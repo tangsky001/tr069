@@ -87,9 +87,9 @@ public class BizTemplateController {
         if (templateId == null || sn.isEmpty()) {
             return Result.fail("缺少 templateId 或 sn");
         }
-        @SuppressWarnings("unchecked")
+        // 兼容 itemParams / params 两种键名，并把值统一转成字符串，防止非字符串值导致类型转换异常
         Map<String, Map<String, String>> itemParams =
-                (Map<String, Map<String, String>>) body.get("itemParams");
+                extractItemParams(body.get("itemParams") != null ? body.get("itemParams") : body.get("params"));
         String roomNo = body.get("roomNo") == null ? "" : String.valueOf(body.get("roomNo")).trim();
         Long execId = executionService.execute(templateId, sn, itemParams, roomNo,
                 UserContext.get().getUsername());
@@ -113,6 +113,31 @@ public class BizTemplateController {
     @RequiresPermission("biz:view")
     public Result<Map<String, Object>> execution(@PathVariable Long id) {
         return Result.ok(executionService.execution(id));
+    }
+
+    /** 提取整包成员入参：外层 key 为成员模板 id（或 "*" 通配），内层为字段覆盖；只收字符串值，忽略空键/空值 */
+    private Map<String, Map<String, String>> extractItemParams(Object raw) {
+        Map<String, Map<String, String>> out = new java.util.LinkedHashMap<>();
+        if (!(raw instanceof Map)) {
+            return out;
+        }
+        Map<?, ?> outer = (Map<?, ?>) raw;
+        for (Map.Entry<?, ?> e : outer.entrySet()) {
+            Object k = e.getKey();
+            Object v = e.getValue();
+            if (k == null || !(v instanceof Map)) {
+                continue;
+            }
+            Map<String, String> m = new java.util.LinkedHashMap<>();
+            Map<?, ?> inner = (Map<?, ?>) v;
+            for (Map.Entry<?, ?> ie : inner.entrySet()) {
+                if (ie.getKey() != null && ie.getValue() != null) {
+                    m.put(String.valueOf(ie.getKey()), String.valueOf(ie.getValue()));
+                }
+            }
+            out.put(String.valueOf(k), m);
+        }
+        return out;
     }
 
     private Long toLong(Object value) {

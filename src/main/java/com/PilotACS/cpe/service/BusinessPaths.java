@@ -40,6 +40,15 @@ public final class BusinessPaths {
         if (data.has(ROOT_TR181)) {
             return ROOT_TR181;
         }
+        // 根对象节点本身没入树时（只有子叶子），按任意路径前缀兜底判断
+        for (String p : data.all().keySet()) {
+            if (p.startsWith(ROOT_TR098)) {
+                return ROOT_TR098;
+            }
+            if (p.startsWith(ROOT_TR181)) {
+                return ROOT_TR181;
+            }
+        }
         return fallback == null || fallback.isBlank() ? ROOT_TR098 : fallback;
     }
 
@@ -67,6 +76,39 @@ public final class BusinessPaths {
         }
         out.add(root + "Services.VoiceService.");
         return out;
+    }
+
+    /** 数据面业务域根路径（业务壳参数判定用，比 businessRoots 更贴近取值面） */
+    public static List<String> dataBusinessRoots(String root) {
+        List<String> out = new ArrayList<>();
+        if (ROOT_TR181.equals(root)) {
+            out.add(ROOT_TR181 + "IP.Interface.");
+            out.add(ROOT_TR181 + "PPP.Interface.");
+            out.add(ROOT_TR181 + "Ethernet.Interface.");
+            out.add(ROOT_TR181 + "Optical.Interface.");
+            out.add(ROOT_TR181 + "WiFi.");
+        } else {
+            out.add(root + "WANDevice.");
+            out.add(root + "LANDevice.");
+        }
+        out.add(root + "Services.VoiceService.");
+        return out;
+    }
+
+    /** 噪音子树（统计/关联设备/诊断等，业务壳判定时剔除） */
+    public static boolean isNoiseSubtree(String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        return path.contains(".Stats.") || path.endsWith(".Stats.")
+                || path.contains(".AssociatedDevice.") || path.endsWith(".AssociatedDevice.")
+                || path.contains(".WMMParameter.") || path.endsWith(".WMMParameter.")
+                || path.contains(".NeighborAP.") || path.endsWith(".NeighborAP.")
+                || path.contains(".Hosts.") || path.endsWith(".Hosts.")
+                || path.contains(".PortMapping.") || path.endsWith(".PortMapping.")
+                || path.contains(".Codec.") || path.endsWith(".Codec.")
+                || path.contains(".VoiceProcessing.") || path.endsWith(".VoiceProcessing.")
+                || path.contains(".Diagnostics.") || path.endsWith(".Diagnostics.");
     }
 
     /** 路径是否带 WiFi/射频词汇 */

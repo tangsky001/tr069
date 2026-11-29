@@ -31,6 +31,18 @@ public class AclSchemaInitializer implements InitializingBean {
             ) ENGINE = InnoDB COMMENT '设备/分组级 ACL（细到每台设备的看与操作授权）'
             """;
 
+    /** 一次性迁移标记表 */
+    private static final String CREATE_MIGRATION_SQL = """
+            CREATE TABLE IF NOT EXISTS `sys_schema_migration` (
+                `name`       VARCHAR(64) NOT NULL COMMENT '一次性迁移标记',
+                `applied_at` DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (`name`)
+            ) ENGINE = InnoDB COMMENT '一次性数据迁移记录'
+            """;
+
+    /** 旧 ACL 表拆分迁移的标记名 */
+    private static final String MIGRATION_ACL_SPLIT = "acl_split_v1";
+
     private final JdbcTemplate jdbcTemplate;
 
     @Value("${acs.acl.auto-create-table:true}")
@@ -50,18 +62,35 @@ public class AclSchemaInitializer implements InitializingBean {
             for (String prefix : new String[]{"olt_", "onu_"}) {
                 jdbcTemplate.execute(String.format(CREATE_ACL_SQL, prefix));
             }
-            Integer legacy = countTable("res_acl");
-            if (legacy != null && legacy > 0) {
-                Integer target = countTable("olt_res_acl");
-                if (target != null && target == 0) {
-                    jdbcTemplate.update("INSERT INTO `olt_res_acl` SELECT * FROM `res_acl`");
-                    Logs.info(Logs.Module.SYSTEM, "旧 ACL 数据已迁至 olt_res_acl", "行数", legacy);
+            if (!isMigrationApplied(MIGRATION_ACL_SPLIT)) {
+                Integer legacy = countTable("res_acl");
+                if (legacy != null && legacy > 0) {
+                    Integer target = countTable("olt_res_acl");
+                    if (target != null && target == 0) {
+                        jdbcTemplate.update("INSERT IGNORE INTO `olt_res_acl`\n"
+                                + "    (`id`,`principal_id`,`scope_type`,`scope_id`,`perms`,`created_by`,`created_at`)\n"
+                                + "SELECT `id`,`principal_id`,`scope_type`,`scope_id`,`perms`,`created_by`,\n"
+                                + "       IFNULL(`created_at`, CURRENT_TIMESTAMP)\n"
+                                + "FROM `res_acl`");
+                        Logs.info(Logs.Module.SYSTEM, "旧 ACL 数据已一次性迁至 olt_res_acl", "行数", legacy);
+                    }
                 }
+                markMigrationApplied(MIGRATION_ACL_SPLIT);
             }
             Logs.info(Logs.Module.SYSTEM, "ACL 表已就绪", "表", "olt_res_acl, onu_res_acl");
         } catch (Exception e) {
             Logs.error(Logs.Module.SYSTEM, "ACL 表自动建表失败，请手工执行 sql/mysql.sql", e);
         }
+    }
+
+    private boolean isMigrationApplied(String name) {
+        Integer n = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM `sys_schema_migration` WHERE `name` = ?", Integer.class, name);
+        return n != null && n > 0;
+    }
+
+    private void markMigrationApplied(String name) {
+        jdbcTemplate.update("INSERT IGNORE INTO `sys_schema_migration` (`name`) VALUES (?)", name);
     }
 
     private Integer countTable(String table) {

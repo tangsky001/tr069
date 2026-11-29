@@ -240,6 +240,32 @@ public final class SoapBuilder {
         return name;
     }
 
+    /** 透传型自定义 RPC 出队前校验：方法名/参数名必须是合法 XML 元素名（防 XML 注入） */
+    public static void validateCustom(String method, Map<String, Object> args) {
+        elementName(method, "RPC 方法名");
+        if (args != null) {
+            validateStructKeys(args);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void validateStructKeys(Map<?, ?> map) {
+        for (Map.Entry<?, ?> e : map.entrySet()) {
+            String key = e.getKey() == null ? null : String.valueOf(e.getKey());
+            elementName(key, "参数名");
+            Object v = e.getValue();
+            if (v instanceof Map<?, ?> m) {
+                validateStructKeys(m);
+            } else if (v instanceof List<?> list) {
+                for (Object item : list) {
+                    if (item instanceof Map<?, ?> m2) {
+                        validateStructKeys(m2);
+                    }
+                }
+            }
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private static void appendStruct(StringBuilder sb, Map<String, Object> map) {
         for (Map.Entry<String, Object> e : map.entrySet()) {

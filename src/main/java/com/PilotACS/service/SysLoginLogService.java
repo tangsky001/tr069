@@ -28,6 +28,15 @@ public class SysLoginLogService extends ServiceImpl<SysLoginLogMapper, SysLoginL
     private static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final DateTimeFormatter INPUT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
 
+    /** 解析时间参数，兼容 yyyy-MM-dd HH:mm:ss 与 yyyy-MM-dd'T'HH:mm:ss 两种格式 */
+    private static LocalDateTime parseDateTime(String s) {
+        String v = s.trim();
+        if (v.contains("T")) {
+            return LocalDateTime.parse(v, INPUT);
+        }
+        return LocalDateTime.parse(v, FMT);
+    }
+
     /** 按条件查询登录日志 */
     public List<Map<String, Object>> search(Long limit, String ip, String source, String from, String to) {
         LambdaQueryWrapper<SysLoginLog> qw = new LambdaQueryWrapper<>();
@@ -39,13 +48,13 @@ public class SysLoginLogService extends ServiceImpl<SysLoginLogMapper, SysLoginL
         }
         try {
             if (StringUtils.hasText(from)) {
-                qw.ge(SysLoginLog::getCreatedAt, LocalDateTime.parse(from, INPUT));
+                qw.ge(SysLoginLog::getCreatedAt, parseDateTime(from));
             }
             if (StringUtils.hasText(to)) {
-                qw.le(SysLoginLog::getCreatedAt, LocalDateTime.parse(to, INPUT));
+                qw.le(SysLoginLog::getCreatedAt, parseDateTime(to));
             }
         } catch (Exception e) {
-            throw new IllegalArgumentException("时间格式应为 yyyy-MM-ddTHH:mm:ss");
+            throw new IllegalArgumentException("时间格式应为 yyyy-MM-dd HH:mm:ss 或 yyyy-MM-ddTHH:mm:ss");
         }
         qw.orderByDesc(SysLoginLog::getId);
         long size = (limit == null || limit <= 0) ? 200 : Math.min(limit, 1000);

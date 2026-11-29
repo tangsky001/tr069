@@ -1,7 +1,9 @@
 package com.PilotACS.worklist.controller;
 
+import com.PilotACS.common.log.Logs;
 import com.PilotACS.common.exception.BusinessException;
 import com.PilotACS.common.result.Result;
+import com.PilotACS.common.security.LoginUser;
 import com.PilotACS.common.security.RequiresPermission;
 import com.PilotACS.common.security.UserContext;
 import com.PilotACS.cpe.store.CpeStore;
@@ -18,7 +20,6 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -37,7 +38,6 @@ import java.util.List;
 import java.util.Map;
 
 /** 工单：建单、状态、下发记录与步骤明细 */
-@Slf4j
 @RestController
 @RequestMapping("/worklist")
 @RequiredArgsConstructor
@@ -62,8 +62,13 @@ public class WorklistController {
     @PostMapping("/instances")
     @RequiresPermission("worklist:update")
     public Result<Worklist> create(@RequestBody CreateRequest body) {
-        String username = body.getUsername() == null || body.getUsername().isBlank()
-                ? UserContext.get().getUsername() : body.getUsername();
+        // 操作人越权修复：只有超管/运维管理员可代他人建单，普通用户传的 username 一律忽略
+        LoginUser current = UserContext.get();
+        boolean canOverrideUser = current != null
+                && (current.isSuperAdmin() || "OPS_ADMIN".equals(current.getRole()));
+        String username = canOverrideUser && body.getUsername() != null && !body.getUsername().isBlank()
+                ? body.getUsername().trim()
+                : (current != null ? current.getUsername() : "console");
         Worklist created = deliveryService.create(
                 body.getSn(),
                 body.getCategory(),
@@ -234,7 +239,7 @@ public class WorklistController {
         try {
             return store.findSnsByParamValue(value);
         } catch (Exception e) {
-            log.warn("按 MAC 反查设备失败: value={}, err={}", value, e.getMessage());
+            Logs.warn(Logs.Module.WORKLIST, "按 MAC 反查设备失败: value={}, err={}", value, e.getMessage());
             return List.of();
         }
     }
@@ -244,12 +249,12 @@ public class WorklistController {
         try {
             return store.findSnsByRoom(room);
         } catch (Exception e) {
-            log.warn("按房间号反查设备失败: room={}, err={}", room, e.getMessage());
+            Logs.warn(Logs.Module.WORKLIST, "按房间号反查设备失败: room={}, err={}", room, e.getMessage());
             return List.of();
         }
     }
 
-    /** 给一页工单补 MAC 文本：一台设备取能力树里第一条 MAC 参数值 */
+    /** 给一页工单补 MAC 文本：一台设备取能力树里第一条本机 MAC 参数值 */
     private void decorateMac(List<Worklist> records) {
         if (records == null || records.isEmpty()) {
             return;
@@ -257,7 +262,13 @@ public class WorklistController {
         for (Worklist w : records) {
             try {
                 w.setMacText(store.loadBizParams(w.getSn()).entrySet().stream()
-                        .filter(e -> e.getKey().endsWith("MACAddress"))
+                        // 排除 Hosts/AssociatedDevice/NeighborAP 下的客户端 MAC，
+                        // 防止把接入终端的 MAC 当成设备自身 MAC 展示
+                        .filter(e -> e.getKey().endsWith("MACAddress")
+                                && !e.getKey().contains(".Hosts.")
+                                && !e.getKey().contains(".AssociatedDevice.")
+                                && !e.getKey().contains(".NeighborAP.")
+                                && e.getValue() != null && !e.getValue().isBlank())
                         .map(Map.Entry::getValue).findFirst().orElse(null));
             } catch (Exception e) {
                 // 参数树没有就空着
@@ -281,7 +292,7 @@ public class WorklistController {
             }
             return LocalDateTime.parse(s, DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
         } catch (Exception e) {
-            log.warn("执行时间筛选参数解析失败: text={}", text);
+            Logs.warn(Logs.Module.WORKLIST, "执行时间筛选参数解析失败: text={}", text);
             return null;
         }
     }

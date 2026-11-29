@@ -48,7 +48,8 @@ public class TaskDispatcher implements RedisTaskQueue.DispatchHandler {
         Map<String, Object> device = null;
         try {
             device = infoCache.get(sn);
-            if (device == null) {
+            // 缓存档案里没有 CR 地址时回源刷新一次，避免设备补报地址后一直用旧缓存唤醒不了
+            if (device == null || blank(device.get("connection_request_url"))) {
                 device = store.findDevice(sn);
                 infoCache.put(sn, device);
             }
@@ -97,7 +98,12 @@ public class TaskDispatcher implements RedisTaskQueue.DispatchHandler {
         return null;
     }
 
-    private String str(Object o) {
+    private static String str(Object o) {
         return o == null ? null : String.valueOf(o);
+    }
+
+    private static boolean blank(Object o) {
+        String s = str(o);
+        return s == null || s.isBlank();
     }
 }

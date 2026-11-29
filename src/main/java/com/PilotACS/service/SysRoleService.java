@@ -7,6 +7,7 @@
 package com.PilotACS.service;
 
 import com.PilotACS.common.constant.AuthConstant;
+import com.PilotACS.common.constant.PermissionGroups;
 import com.PilotACS.common.exception.BusinessException;
 import com.PilotACS.common.security.LoginUser;
 import com.PilotACS.common.security.UserContext;
@@ -26,6 +27,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -93,14 +95,30 @@ public class SysRoleService extends ServiceImpl<SysRoleMapper, SysRole> {
         if (AuthConstant.ITMS_ROLE_CODE.equals(code) && (operator == null || !operator.isSuperAdmin())) {
             throw new BusinessException("仅超级管理员可以编辑 ITMS 权限");
         }
-        rolePermissionMapper.delete(new LambdaQueryWrapper<SysRolePermission>().eq(SysRolePermission::getRoleCode, code));
+        // 先整体校验再落库，避免无效输入清空已有权限
+        LinkedHashSet<String> validPerms = new LinkedHashSet<>();
         if (permissions != null) {
-            for (String code0 : permissions) {
-                SysRolePermission rp = new SysRolePermission();
-                rp.setRoleCode(code);
-                rp.setPermCode(code0);
-                rolePermissionMapper.insert(rp);
+            for (String raw : permissions) {
+                if (raw == null || raw.isBlank()) {
+                    continue;
+                }
+                String p = raw.trim();
+                if (!PermissionGroups.exists(p)) {
+                    throw new BusinessException(400, "未知权限码: " + p);
+                }
+                if (!(operator == null || operator.isSuperAdmin()
+                        || operator.getPermissions() != null && operator.getPermissions().contains(p))) {
+                    throw new BusinessException(403, "不可授予自身未拥有的权限: " + p);
+                }
+                validPerms.add(p);
             }
+        }
+        rolePermissionMapper.delete(new LambdaQueryWrapper<SysRolePermission>().eq(SysRolePermission::getRoleCode, code));
+        for (String p : validPerms) {
+            SysRolePermission rp = new SysRolePermission();
+            rp.setRoleCode(code);
+            rp.setPermCode(p);
+            rolePermissionMapper.insert(rp);
         }
     }
 

@@ -8,7 +8,6 @@ package com.PilotACS.service;
 
 import com.PilotACS.common.constant.AuthConstant;
 import com.PilotACS.common.log.Logs;
-import com.PilotACS.common.constant.PermissionGroups;
 import com.PilotACS.common.enums.ClientType;
 import com.PilotACS.common.exception.BusinessException;
 import com.PilotACS.common.security.LoginUser;
@@ -32,6 +31,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /** 用户管理服务 */
 @Service
@@ -113,7 +113,7 @@ public class SysUserService extends ServiceImpl<SysUserMapper, SysUser> {
         }
         LoginUser operator = UserContext.get();
         boolean targetSuper = isSuperAdmin(target);
-        if (targetSuper && (operator == null || operator.getUserId() != id)) {
+        if (targetSuper && (operator == null || !Objects.equals(operator.getUserId(), id))) {
             throw new BusinessException("超级管理员禁止编辑");
         }
         if (AuthConstant.ITMS_USERNAME.equals(target.getUsername())
@@ -124,7 +124,10 @@ public class SysUserService extends ServiceImpl<SysUserMapper, SysUser> {
             if (targetSuper) {
                 throw new BusinessException("超级管理员禁止变更角色");
             }
-            checkRoleAssignable(dto.getRole());
+            if (operator != null && !operator.isSuperAdmin() && Objects.equals(operator.getUserId(), id)) {
+                throw new BusinessException("禁止修改自己的角色");
+            }
+            checkRoleAssignable(dto.getRole(), operator);
             SysUser upd = new SysUser();
             upd.setId(id);
             upd.setRoleCode(dto.getRole());
@@ -195,6 +198,11 @@ public class SysUserService extends ServiceImpl<SysUserMapper, SysUser> {
 
     /** 校验角色可分配 */
     private void checkRoleAssignable(String code) {
+        checkRoleAssignable(code, UserContext.get());
+    }
+
+    /** 校验角色可分配（带操作人上下文） */
+    private void checkRoleAssignable(String code, LoginUser operator) {
         SysRole role = roleMapper.selectById(code);
         if (role == null) {
             throw new BusinessException("角色不存在");
@@ -202,6 +210,9 @@ public class SysUserService extends ServiceImpl<SysUserMapper, SysUser> {
         if (role.getBuiltin() != null && role.getBuiltin() == 1) {
             throw new BusinessException("内置角色禁止分配");
         }
-        PermissionGroups.allCodes();
+        if ("OPS_ADMIN".equals(code) && (operator == null
+                || !operator.isSuperAdmin() && !"OPS_ADMIN".equals(operator.getRole()))) {
+            throw new BusinessException("仅管理员可分配运维管理员角色");
+        }
     }
 }

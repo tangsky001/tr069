@@ -12,6 +12,8 @@ import com.PilotACS.cpe.model.DeviceData;
 import com.PilotACS.cpe.model.RpcRequest;
 import com.PilotACS.cpe.model.TaskRun;
 import com.PilotACS.cpe.service.BusinessPaths;
+import com.PilotACS.cpe.soap.SoapBuilder;
+import com.PilotACS.cpe.store.CpeStore;
 import com.PilotACS.common.log.Logs;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
@@ -21,6 +23,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** 任务 → RPC 步骤展开器 */
 @Component
@@ -53,6 +56,14 @@ public class TaskPlanner {
     @SuppressWarnings("unchecked")
     public TaskRun build(Map<String, Object> taskRow, DeviceData data, String root,
                          Map<String, CpeParam> modelParams) {
+        return build(taskRow, data, root, modelParams, java.util.Set.of());
+    }
+
+    /** badParams：设备已明确拒绝的参数名（组包时剔除，避免反复下发失败参数） */
+    @SuppressWarnings("unchecked")
+    public TaskRun build(Map<String, Object> taskRow, DeviceData data, String root,
+                         Map<String, CpeParam> modelParams, Set<String> badParams) {
+        Set<String> bad = badParams == null ? Set.of() : badParams;
         TaskRun run = new TaskRun();
         run.setTaskId(((Number) taskRow.get("id")).longValue());
         Object no = taskRow.get("task_no");
@@ -61,7 +72,9 @@ public class TaskPlanner {
         Object pj = taskRow.get("params_json");
         if (pj instanceof String s && !s.isBlank()) {
             try {
-                run.setParams(JSON.readValue(s, Map.class));
+                Map<String, Object> parsed = new LinkedHashMap<>(JSON.readValue(s, Map.class));
+                parsed.remove("__summary");
+                run.setParams(parsed);
             } catch (Exception ignore) {
                 run.setParams(new LinkedHashMap<>());
             }
@@ -73,6 +86,15 @@ public class TaskPlanner {
                 List<String> names = strList(params.get("names"));
                 if (names.isEmpty()) {
                     names = strList(params.get("paths"));
+                }
+                if (names.isEmpty()) {
+                    names = strList(params.get("ParameterNames"));
+                }
+                if (names.isEmpty()) {
+                    names = strList(params.get("parameterNames"));
+                }
+                if (names.isEmpty() && !Boolean.TRUE.equals(params.get("resume"))) {
+                    throw new IllegalArgumentException("GetParameterValues 缺少目标参数路径列表");
                 }
                 if (Boolean.TRUE.equals(params.get("resume")) && !names.isEmpty()) {
                     List<String> remaining = names.stream().filter(n -> data.value(n) == null).toList();
@@ -93,20 +115,33 @@ public class TaskPlanner {
             }
             case TYPE_SPV -> {
                 List<RpcRequest.NameValue> values = nameValues(params, data, modelParams);
+                if (values.isEmpty()) {
+                    throw new IllegalArgumentException("SetParameterValues 参数列表为空，拒绝空下发");
+                }
                 validateSpv(values, data, modelParams);
                 run.getSteps().add(new TaskRun.RpcStep(RpcRequest.spv(values, key), "apply"));
+                // 回读校验跳过 Password 类参数：设备按规范允许回空/掩码，回读必报偏差
                 if (props.isSpvReadback() && !values.isEmpty()) {
-                    appendGpv(run, values.stream().map(RpcRequest.NameValue::name).toList(), "verify");
+                    appendGpv(run, values.stream().map(RpcRequest.NameValue::name)
+                            .filter(n -> !CpeStore.isSecretLeaf(n)).toList(), "verify");
                 }
             }
             case TYPE_ADD -> {
+                String path = str(params.get("path"));
+                if (path == null || path.isBlank()) {
+                    throw new IllegalArgumentException("AddObject 缺少目标对象路径");
+                }
                 RpcRequest r = RpcRequest.of(RpcRequest.Kind.ADD_OBJECT, key);
-                r.setPath(str(params.get("path")));
+                r.setPath(path);
                 run.getSteps().add(new TaskRun.RpcStep(r, "apply"));
             }
             case TYPE_DEL -> {
+                String path = str(params.get("path"));
+                if (path == null || path.isBlank()) {
+                    throw new IllegalArgumentException("DeleteObject 缺少目标对象路径");
+                }
                 RpcRequest r = RpcRequest.of(RpcRequest.Kind.DELETE_OBJECT, key);
-                r.setPath(str(params.get("path")));
+                r.setPath(path);
                 run.getSteps().add(new TaskRun.RpcStep(r, "apply"));
             }
             case TYPE_REBOOT -> run.getSteps().add(new TaskRun.RpcStep(
@@ -114,7 +149,11 @@ public class TaskPlanner {
             case TYPE_FACTORY_RESET -> run.getSteps().add(new TaskRun.RpcStep(
                     RpcRequest.of(RpcRequest.Kind.FACTORY_RESET, key), "apply"));
             case TYPE_DOWNLOAD -> {
-                RpcRequest r = RpcRequest.download(key, str(params.get("fileType")), str(params.get("url")),
+                String url = str(params.get("url"));
+                if (url == null || url.isBlank()) {
+                    throw new IllegalArgumentException("Download 缺少下载 URL");
+                }
+                RpcRequest r = RpcRequest.download(key, str(params.get("fileType")), url,
                         str(params.get("fileName")), num(params.get("fileSize")));
                 r.setUsername(str(params.get("username")));
                 r.setPassword(str(params.get("password")));
@@ -122,13 +161,17 @@ public class TaskPlanner {
             }
             case TYPE_METHODS -> run.getSteps().add(new TaskRun.RpcStep(
                     RpcRequest.of(RpcRequest.Kind.GET_RPC_METHODS, key), "apply"));
-            case TYPE_CUSTOM -> run.getSteps().add(new TaskRun.RpcStep(
-                    RpcRequest.custom(str(params.get("method")), castMap(params.get("args")), key), "apply"));
+            case TYPE_CUSTOM -> {
+                String method = str(params.get("method"));
+                Map<String, Object> args = castMap(params.get("args"));
+                SoapBuilder.validateCustom(method, args);
+                run.getSteps().add(new TaskRun.RpcStep(RpcRequest.custom(method, args, key), "apply"));
+            }
             case TYPE_REFRESH_BIZ -> {
                 if (Boolean.TRUE.equals(params.get("resume"))) {
-                    appendGpv(run, uncollectedBizLeaves(data, root), "collect");
+                    appendGpv(run, uncollectedBizLeaves(data, root, bad), "collect");
                 } else {
-                    List<String> leaves = modelLeaves(modelParams, root);
+                    List<String> leaves = modelLeaves(modelParams, root, bad);
                     if (!leaves.isEmpty()) {
                         appendGpv(run, leaves, "collect");
                     } else {
@@ -140,7 +183,7 @@ public class TaskPlanner {
             }
             case TYPE_ADAPT_PROBE -> {
                 if (Boolean.TRUE.equals(params.get("resume"))) {
-                    List<String> missing = uncollectedBizLeaves(data, root);
+                    List<String> missing = uncollectedBizLeaves(data, root, bad);
                     Logs.info(Logs.Module.CPE_PUSH, "探测任务断点续跑", "任务", run.getTaskId(),
                             "待采", missing.size());
                     appendGpv(run, missing, "collect");
@@ -149,8 +192,11 @@ public class TaskPlanner {
                             RpcRequest.gpn(root, false, key), "probe"));
                 }
             }
-            default -> run.getSteps().add(new TaskRun.RpcStep(
-                    RpcRequest.custom(run.getType(), params, key), "apply"));
+            default -> {
+                SoapBuilder.validateCustom(run.getType(), params);
+                run.getSteps().add(new TaskRun.RpcStep(
+                        RpcRequest.custom(run.getType(), params, key), "apply"));
+            }
         }
         return run;
     }
@@ -187,35 +233,42 @@ public class TaskPlanner {
         return run.getSteps().stream().anyMatch(s -> s.purpose().equals(purpose));
     }
 
-    /** 模板里业务域下的叶子路径（组装 GPV 用） */
-    private List<String> modelLeaves(Map<String, CpeParam> modelParams, String root) {
+    /** 模板里业务域下的叶子路径（组装 GPV 用，剔除噪声子树与设备拒绝的参数） */
+    private List<String> modelLeaves(Map<String, CpeParam> modelParams, String root, Set<String> bad) {
         List<String> out = new ArrayList<>();
         if (modelParams == null || modelParams.isEmpty()) {
             return out;
         }
         for (String br : BusinessPaths.businessRoots(root)) {
             for (String p : modelParams.keySet()) {
-                if (p.startsWith(br) && !p.endsWith(".")) {
-                    out.add(p);
+                if (!p.startsWith(br) || p.endsWith(".") || BusinessPaths.isNoiseSubtree(p)
+                        || bad.contains(p)) {
+                    continue;
                 }
+                out.add(p);
             }
         }
         return out;
     }
 
     /** 业务域里还没取到值的叶子 */
-    private List<String> uncollectedBizLeaves(DeviceData data, String root) {
+    private List<String> uncollectedBizLeaves(DeviceData data, String root, Set<String> bad) {
         List<String> out = new ArrayList<>();
         for (String br : BusinessPaths.businessRoots(root)) {
             for (String p : data.leaves(br)) {
-                if (data.value(p) == null) {
-                    out.add(p);
+                if (data.value(p) == null || BusinessPaths.isNoiseSubtree(p) || bad.contains(p)) {
+                    continue;
                 }
+                out.add(p);
             }
         }
-        out.addAll(BusinessPaths.vendorWifiLeaves(data));
+        for (String p : BusinessPaths.vendorWifiLeaves(data)) {
+            if (!bad.contains(p)) {
+                out.add(p);
+            }
+        }
         for (String p : BusinessPaths.blindWifiLeaves(data)) {
-            if (data.value(p) == null) {
+            if (data.value(p) == null || bad.contains(p)) {
                 out.add(p);
             }
         }
@@ -228,6 +281,9 @@ public class TaskPlanner {
         for (RpcRequest.NameValue nv : values) {
             if (nv.name() == null || nv.name().isBlank()) {
                 throw new IllegalArgumentException("参数名不能为空");
+            }
+            if (nv.name().endsWith(".")) {
+                throw new IllegalArgumentException("参数路径是对象节点，不可直接赋值: " + nv.name());
             }
             CpeParam known = data.get(nv.name());
             if (known == null && modelParams != null) {
@@ -247,7 +303,7 @@ public class TaskPlanner {
         }
     }
 
-    /** 已知参数的基础类型校验 */
+    /** 已知参数的基础类型校验（错误信息里密码类参数值打码） */
     private void checkValueType(RpcRequest.NameValue nv, String type) {
         if (type == null || nv.value() == null || nv.value().isBlank()) {
             return;
@@ -258,11 +314,11 @@ public class TaskPlanner {
             switch (t) {
                 case "unsignedint" -> {
                     long n = Long.parseLong(v);
-                    if (n < 0) {
+                    if (n < 0 || n > 0xFFFFFFFFL) {
                         throw new NumberFormatException();
                     }
                 }
-                case "int" -> Long.parseLong(v);
+                case "int" -> Integer.parseInt(v);
                 case "boolean" -> {
                     if (!v.equalsIgnoreCase("true") && !v.equalsIgnoreCase("false")
                             && !"0".equals(v) && !"1".equals(v)) {
@@ -273,7 +329,8 @@ public class TaskPlanner {
                 }
             }
         } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("参数类型不匹配(" + type + "): " + nv.name() + " = " + v);
+            String safeVal = CpeStore.isSecretLeaf(nv.name()) ? "******" : v;
+            throw new IllegalArgumentException("参数类型不匹配(" + type + "): " + nv.name() + " = " + safeVal);
         }
     }
 
@@ -320,18 +377,24 @@ public class TaskPlanner {
         return new ArrayList<>(dedup.values());
     }
 
-    /** 类型三路解析：会话参数树 → 机型参数库 → 显式声明（缺省 string） */
+    /** 类型三路解析：会话参数树 → 机型参数库 → 显式声明（缺省 string）；显式非 string 类型优先于已知库的 string 泛型 */
     private String resolveParamType(String path, String explicitType, String value,
                                     DeviceData data, Map<String, CpeParam> modelParams) {
         CpeParam known = data == null ? null : data.get(path);
         if ((known == null || known.type() == null || known.type().isBlank()) && modelParams != null) {
             known = modelParams.get(path);
         }
+        boolean explicitNonString = explicitType != null && !explicitType.isBlank()
+                && !"string".equalsIgnoreCase(explicitType) && !"xsd:string".equalsIgnoreCase(explicitType);
         if (known != null && known.type() != null && !known.type().isBlank()) {
-            return known.type();
+            boolean knownGeneric = "string".equalsIgnoreCase(known.type())
+                    || "xsd:string".equalsIgnoreCase(known.type());
+            // 已知类型是 string 泛型而调用方显式给了更精确类型时，以显式类型为准
+            if (!knownGeneric || !explicitNonString) {
+                return known.type();
+            }
         }
-        if (explicitType != null && !explicitType.isBlank()
-                && !"string".equalsIgnoreCase(explicitType) && !"xsd:string".equalsIgnoreCase(explicitType)) {
+        if (explicitNonString) {
             return explicitType;
         }
         return explicitType == null || explicitType.isBlank() ? "string" : explicitType;

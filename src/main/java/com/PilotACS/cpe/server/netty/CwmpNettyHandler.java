@@ -22,13 +22,17 @@ import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
-import java.util.List;
+import io.netty.handler.timeout.IdleStateEvent;
+import io.netty.util.AttributeKey;
 import jakarta.annotation.PreDestroy;
 import org.springframework.stereotype.Component;
 
 import java.net.InetSocketAddress;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Base64;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -37,6 +41,11 @@ import java.util.concurrent.RejectedExecutionException;
 @Component
 @ChannelHandler.Sharable
 public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
+
+    /** 该连接当前绑定的会话 id（设备不带 Cookie 时兜底，收尾时清除） */
+    private static final AttributeKey<String> ATTR_SESSION_ID = AttributeKey.valueOf("cwmp.sessionId");
+    /** 单连接在飞标记：CWMP 只允许同一连接串行处理一个请求 */
+    private static final AttributeKey<Boolean> ATTR_IN_FLIGHT = AttributeKey.valueOf("cwmp.inFlight");
 
     private final CwmpService cwmpService;
     private final CpeProperties props;
@@ -60,8 +69,15 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest request) {
+        String remoteAddr = remoteAddr(ctx, request);
+        // 同一连接并发流水线请求直接拒绝（设备重传旧请求时常见），防止两跳交错破坏会话状态机
+        if (Boolean.TRUE.equals(ctx.channel().attr(ATTR_IN_FLIGHT).get())) {
+            Logs.warn(Logs.Module.CPE, "拒绝单连接并发流水线请求（CWMP 仅支持单在飞请求）", "地址", remoteAddr);
+            ctx.channel().attr(ATTR_IN_FLIGHT).set(Boolean.FALSE);
+            respond(ctx, false, build(HttpResponseStatus.SERVICE_UNAVAILABLE, null, null));
+            return;
+        }
         boolean keepAlive = HttpUtil.isKeepAlive(request);
-        String remoteAddr = remoteAddr(ctx);
         if (!"POST".equalsIgnoreCase(request.method().name())) {
             respond(ctx, keepAlive, build(HttpResponseStatus.METHOD_NOT_ALLOWED, null, null));
             return;
@@ -71,24 +87,59 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
                     r -> r.headers().set(HttpHeaderNames.WWW_AUTHENTICATE, "Basic realm=\"acs\"")));
             return;
         }
-        // 先在 event loop 上把报文取出（channelRead0 返回后 FullHttpRequest 会被释放）
-        String body = request.content().toString(StandardCharsets.UTF_8);
-        String sessionId = cookieSession(request);
+        // 先在 event loop 上把报文取出（channelRead0 返回后 FullHttpRequest 会被释放）；
+        // 字符集按请求头声明解析，缺省 UTF-8（个别设备带 charset=gb2312 之类的 Content-Type）
+        Charset charset = HttpUtil.getCharset(request, StandardCharsets.UTF_8);
+        String body = request.content().toString(charset);
+        String cookieSid = cookieSession(request);
+        if (cookieSid == null) {
+            cookieSid = ctx.channel().attr(ATTR_SESSION_ID).get();
+        }
+        String sessionId = cookieSid;
+        ctx.channel().attr(ATTR_IN_FLIGHT).set(Boolean.TRUE);
+        // 处理期间停读：不让同一连接的下一个请求挤进来
+        ctx.channel().config().setAutoRead(false);
         try {
-            businessPool.execute(() -> {
-                CwmpService.Reply settled;
-                try {
-                    settled = cwmpService.processRequest(body, sessionId, remoteAddr);
-                } catch (Exception e) {
-                    Logs.error(Logs.Module.CPE, "CWMP 报文处理异常", e,
-                            "地址", remoteAddr);
-                    settled = CwmpService.Reply.empty(500);
-                }
-                respond(ctx, keepAlive, toResponse(settled));
-            });
+            businessPool.execute(() -> processOnBizThread(ctx, body, sessionId, remoteAddr, keepAlive));
         } catch (RejectedExecutionException e) {
+            ctx.channel().attr(ATTR_IN_FLIGHT).set(Boolean.FALSE);
+            ctx.channel().config().setAutoRead(true);
             Logs.warn(Logs.Module.CPE, "业务线程池已满，回 503 让设备重试", "地址", remoteAddr);
-            respond(ctx, keepAlive, build(HttpResponseStatus.SERVICE_UNAVAILABLE, null, null));
+            respond(ctx, false, build(HttpResponseStatus.SERVICE_UNAVAILABLE, null, null));
+        }
+    }
+
+    private void processOnBizThread(ChannelHandlerContext ctx, String body, String sessionId,
+                                    String remoteAddr, boolean keepAlive) {
+        boolean closeAfter = !keepAlive;
+        try {
+            CwmpService.Reply settled;
+            if (!ctx.channel().isActive()) {
+                return;
+            }
+            try {
+                settled = cwmpService.processRequest(body, sessionId, remoteAddr);
+            } catch (Exception e) {
+                Logs.error(Logs.Module.CPE, "CWMP 报文处理异常", e,
+                        "地址", remoteAddr);
+                settled = CwmpService.Reply.empty(500);
+            }
+            if (settled.newSessionId() != null) {
+                ctx.channel().attr(ATTR_SESSION_ID).set(settled.newSessionId());
+            } else if (settled.httpStatus() == HttpResponseStatus.NO_CONTENT.code()) {
+                // 204 = 会话收尾，连接上挂的会话 id 一并清掉
+                ctx.channel().attr(ATTR_SESSION_ID).set(null);
+            }
+            closeAfter = !keepAlive || settled.httpStatus() == HttpResponseStatus.NO_CONTENT.code();
+            respond(ctx, !closeAfter, toResponse(settled));
+        } finally {
+            boolean shouldClose = closeAfter;
+            ctx.channel().eventLoop().execute(() -> {
+                ctx.channel().attr(ATTR_IN_FLIGHT).set(Boolean.FALSE);
+                if (!shouldClose && ctx.channel().isActive()) {
+                    ctx.channel().config().setAutoRead(true);
+                }
+            });
         }
     }
 
@@ -112,7 +163,10 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
     }
 
     private void respond(ChannelHandlerContext ctx, boolean keepAlive, FullHttpResponse response) {
-        HttpUtil.setContentLength(response, response.content().readableBytes());
+        // 204 无 body，不带 Content-Length（个别设备对带长度头的 204 解析异常）
+        if (response.status().code() != HttpResponseStatus.NO_CONTENT.code()) {
+            HttpUtil.setContentLength(response, response.content().readableBytes());
+        }
         response.headers().set(HttpHeaderNames.CONNECTION,
                 keepAlive ? HttpHeaderValues.KEEP_ALIVE : HttpHeaderValues.CLOSE);
         if (keepAlive) {
@@ -123,7 +177,26 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
     }
 
     @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        ctx.channel().attr(ATTR_IN_FLIGHT).set(Boolean.FALSE);
+        ctx.channel().attr(ATTR_SESSION_ID).set(null);
+        super.channelInactive(ctx);
+    }
+
+    @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        if (evt instanceof IdleStateEvent) {
+            ctx.channel().attr(ATTR_IN_FLIGHT).set(Boolean.FALSE);
+            Logs.debug(Logs.Module.CPE, "CWMP 连接空闲超时，主动关闭", "地址", remoteAddr(ctx));
+            ctx.close();
+            return;
+        }
+        super.userEventTriggered(ctx, evt);
+    }
+
+    @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+        ctx.channel().attr(ATTR_IN_FLIGHT).set(Boolean.FALSE);
         Logs.debug(Logs.Module.CPE, "CWMP 连接异常", "地址", remoteAddr(ctx), "原因", cause.toString());
         ctx.close();
     }
@@ -134,6 +207,27 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
             return addr.getAddress().getHostAddress();
         }
         return "";
+    }
+
+    /**
+     * 经反代（nginx 等）接入时，来源是 127.0.0.1：按来源地址找回会话会全部串台，
+     * 优先取 X-Forwarded-For/X-Real-IP 还原真实设备地址。
+     */
+    private String remoteAddr(ChannelHandlerContext ctx, FullHttpRequest request) {
+        String peer = remoteAddr(ctx);
+        if (("127.0.0.1".equals(peer) || "0:0:0:0:0:0:0:1".equals(peer) || "::1".equals(peer))
+                && request != null) {
+            String xff = request.headers().get("X-Forwarded-For");
+            if (xff != null && !xff.isBlank()) {
+                int comma = xff.indexOf(',');
+                return (comma > 0 ? xff.substring(0, comma) : xff).trim();
+            }
+            String realIp = request.headers().get("X-Real-IP");
+            if (realIp != null && !realIp.isBlank()) {
+                return realIp.trim();
+            }
+        }
+        return peer;
     }
 
     private FullHttpResponse build(HttpResponseStatus status, byte[] payload,
@@ -156,7 +250,10 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
         }
         String expected = Base64.getEncoder().encodeToString(
                 (props.getAuthUsername() + ":" + props.getAuthPassword()).getBytes(StandardCharsets.UTF_8));
-        boolean ok = expected.equals(auth.substring(6).trim());
+        // 常数时间比较，避免逐字节短路泄露比对进度
+        boolean ok = MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                auth.substring(6).trim().getBytes(StandardCharsets.UTF_8));
         if (!ok) {
             Logs.warn(Logs.Module.CPE, "CPE Basic 认证失败", "地址", remoteAddr);
         }

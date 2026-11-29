@@ -81,11 +81,25 @@ public class GroupService {
         String type = normalizeMemberType(memberType);
         List<GroupNodeView> tree = GroupScopeContext.with(type, () -> doTree(type));
         GroupNodeView root = tree.isEmpty() ? null : tree.get(0);
-        Map<String, GroupNodeView> treeByName = new HashMap<>();
+        Map<String, Long> totalsByCode = new HashMap<>();
+        Map<String, Long> totalsByName = new HashMap<>();
+        /** 已被 civilCode 分组覆盖的省份名：业务规范一个省份只建一个 level1 分组、优先绑定 civilCode */
+        Set<String> codeCoveredProvinces = new HashSet<>();
         if (root != null && root.getChildren() != null) {
             for (GroupNodeView node : root.getChildren()) {
-                if (node.getLevel() == 1 && node.getName() != null) {
-                    treeByName.put(node.getName(), node);
+                if (node.getLevel() != 1) {
+                    continue;
+                }
+                String code = node.getCivilCode();
+                if (code != null && !code.isBlank() && civilCodeService.node(code) != null) {
+                    totalsByCode.merge(code, node.getMemberTotal(), Long::sum);
+                    codeCoveredProvinces.add(civilCodeService.node(code).getName());
+                    continue;
+                }
+                // 无有效 civilCode 的分组：仅当该省份尚无 civilCode 分组时才按名称计入，防止同省重复叠加
+                String name = node.getName();
+                if (name != null && !codeCoveredProvinces.contains(name)) {
+                    totalsByName.merge(name, node.getMemberTotal(), Long::sum);
                 }
             }
         }
@@ -94,8 +108,8 @@ public class GroupService {
         List<CivilCodeNode> allProvinces = civilCodeService.children(null);
         int index = 0;
         for (CivilCodeNode province : allProvinces) {
-            GroupNodeView hit = treeByName.get(province.getName());
-            long value = hit == null ? 0 : hit.getMemberTotal();
+            long value = totalsByCode.getOrDefault(province.getCode(), 0L)
+                    + totalsByName.getOrDefault(province.getName(), 0L);
             ProvinceMapVO.Province row = new ProvinceMapVO.Province();
             row.setName(province.getName());
             row.setValue(value);
@@ -208,34 +222,29 @@ public class GroupService {
         fillMembers(root.getChildren(), membersByRef);
         List<GroupMemberBrief> rootMembers = new ArrayList<>();
         if (MEMBER_TYPE_OLT.equals(type)) {
-            long boundCount = 0;
-            for (Map.Entry<String, Long> entry : counts.entrySet()) {
-                if (!ROOT_REF.equals(entry.getKey())) {
-                    boundCount += entry.getValue();
-                }
-            }
-            Long totalDevices = oltDeviceMapper.selectCount(new LambdaQueryWrapper<OltDevice>()
-                    .eq(OltDevice::getDeleted, 0));
-            if (totalDevices != null && totalDevices > boundCount) {
-                Set<Long> boundIds = new HashSet<>();
-                for (GroupMember member : memberRows) {
+            Set<Long> boundIds = new HashSet<>();
+            for (GroupMember member : memberRows) {
+                if (!ROOT_REF.equals(member.getGroupRef())) {
                     boundIds.add(member.getMemberId());
                 }
-                for (OltDevice device : oltDeviceMapper.selectList(new LambdaQueryWrapper<OltDevice>()
-                        .eq(OltDevice::getDeleted, 0))) {
-                    if (!boundIds.contains(device.getId()) && (hidden == null || !hidden.contains(device.getId()))) {
-                        rootMembers.add(new GroupMemberBrief() {{
-                            setId(device.getId());
-                            setRef(String.valueOf(device.getId()));
-                            setName(device.getName());
-                        }});
-                    }
+            }
+            int visibleTotal = 0;
+            for (OltDevice device : oltDeviceMapper.selectList(new LambdaQueryWrapper<OltDevice>()
+                    .eq(OltDevice::getDeleted, 0))) {
+                if (hidden != null && hidden.contains(device.getId())) {
+                    continue;
+                }
+                visibleTotal++;
+                if (!boundIds.contains(device.getId())) {
+                    rootMembers.add(new GroupMemberBrief() {{
+                        setId(device.getId());
+                        setRef(String.valueOf(device.getId()));
+                        setName(device.getName());
+                    }});
                 }
             }
-            int visibleTotal = totalDevices == null ? 0
-                    : (int) (totalDevices - (hidden == null ? 0 : hidden.size()));
-            root.setMemberCount(Math.max(visibleTotal - boundCount, 0));
-            root.setMemberTotal(Math.max(visibleTotal, 0));
+            root.setMemberCount(rootMembers.size());
+            root.setMemberTotal(visibleTotal);
         } else {
             List<Map<String, Object>> devices = cpeStore.allDevices();
             Set<String> boundRefs = new HashSet<>();
@@ -424,33 +433,72 @@ public class GroupService {
         if (MEMBER_TYPE_ONU.equals(type)) {
             Set<String> hiddenRefs = deviceAclService.hiddenOnuRefs(UserContext.get());
             List<String> sns = bindings.stream()
-                    .map(GroupMember::getMemberRef).filter(java.util.Objects::nonNull).toList();
+                    .map(GroupMember::getMemberRef)
+                    .filter(s -> s != null && (hiddenRefs == null || !hiddenRefs.contains(s)))
+                    .distinct().toList();
             Map<String, Map<String, Object>> bySn = new HashMap<>();
             for (Map<String, Object> device : cpeStore.devicesBySns(sns)) {
                 bySn.put(String.valueOf(device.get("sn")), device);
             }
+            Map<String, String> pathCache = buildPathTextMap();
             for (GroupMember binding : bindings) {
                 String sn = binding.getMemberRef();
                 if (hiddenRefs != null && sn != null && hiddenRefs.contains(sn)) {
                     continue;
                 }
-                rows.add(onuMemberView(binding, nodeRef, groupText, bySn.get(sn)));
+                rows.add(onuMemberView(binding, nodeRef, groupText, bySn.get(sn), pathCache));
             }
             return rows;
         }
         Set<Long> hidden = deviceAclService.hiddenOltIds(UserContext.get());
+        List<Long> visibleOltIds = bindings.stream()
+                .map(GroupMember::getMemberId)
+                .filter(id -> id != null && id > 0 && (hidden == null || !hidden.contains(id)))
+                .distinct().toList();
+        Map<Long, OltDevice> oltById = new HashMap<>();
+        if (!visibleOltIds.isEmpty()) {
+            for (OltDevice d : oltDeviceMapper.selectBatchIds(visibleOltIds)) {
+                if (d == null || (d.getDeleted() != null && d.getDeleted() != 0)) {
+                    continue;
+                }
+                oltById.put(d.getId(), d);
+            }
+        }
         for (GroupMember binding : bindings) {
             if (hidden != null && hidden.contains(binding.getMemberId())) {
                 continue;
             }
-            OltDevice device = oltDeviceMapper.selectById(binding.getMemberId());
-            if (device == null || (device.getDeleted() != null && device.getDeleted() == 1)) {
+            OltDevice device = oltById.get(binding.getMemberId());
+            if (device == null) {
                 continue;
             }
             rows.add(memberView(binding.getId(), nodeRef, groupText, device,
                     binding.getCreatedAt(), binding.getCreatedBy()));
         }
         return rows;
+    }
+
+    /** 全部分组的路径文案缓存（一次查询构建，避免逐行回溯父级）。 */
+    private Map<String, String> buildPathTextMap() {
+        List<ResGroup> all = groupMapper.selectList(null);
+        Map<Long, ResGroup> byId = new HashMap<>();
+        for (ResGroup g : all) {
+            byId.put(g.getId(), g);
+        }
+        Map<String, String> out = new HashMap<>();
+        out.put(ROOT_REF, ROOT_NAME);
+        for (ResGroup g : all) {
+            List<String> names = new ArrayList<>();
+            names.add(ROOT_NAME);
+            ResGroup cur = g;
+            int guard = 0;
+            while (cur != null && guard++ < 20) {
+                names.add(1, cur.getName());
+                cur = cur.getParentId() == null ? null : byId.get(cur.getParentId());
+            }
+            out.put(GROUP_PREFIX + g.getId(), String.join(" / ", names));
+        }
+        return out;
     }
 
     /** 根节点 OLT 成员。 */
@@ -478,12 +526,13 @@ public class GroupService {
         List<GroupMemberView> rows = new ArrayList<>();
         Map<String, GroupMember> bindingBySn = onuBindingsBySn();
         Set<String> hiddenRefs = deviceAclService.hiddenOnuRefs(UserContext.get());
+        Map<String, String> pathCache = buildPathTextMap();
         for (Map<String, Object> device : cpeStore.allDevices()) {
             String sn = String.valueOf(device.get("sn"));
             if (hiddenRefs != null && hiddenRefs.contains(sn)) {
                 continue;
             }
-            rows.add(onuMemberView(bindingBySn.get(sn), ROOT_REF, ROOT_NAME, device));
+            rows.add(onuMemberView(bindingBySn.get(sn), ROOT_REF, ROOT_NAME, device, pathCache));
         }
         return rows;
     }
@@ -503,13 +552,14 @@ public class GroupService {
 
     /** 组装 ONU 成员行。 */
     private GroupMemberView onuMemberView(GroupMember binding, String nodeRef, String groupText,
-                                          Map<String, Object> device) {
+                                          Map<String, Object> device, Map<String, String> pathCache) {
         GroupMemberView row = new GroupMemberView();
         row.setId(binding == null ? null : binding.getId());
         row.setNodeRef(nodeRef);
         row.setGroupText(groupText);
-        row.setActualGroupText(binding == null || binding.getGroupRef() == null
-                ? ROOT_NAME : pathText(binding.getGroupRef()));
+        String actualRef = binding == null || binding.getGroupRef() == null ? ROOT_REF : binding.getGroupRef();
+        row.setActualGroupText(pathCache != null && pathCache.containsKey(actualRef)
+                ? pathCache.get(actualRef) : pathText(actualRef));
         row.setOltId(null);
         String sn = device != null ? String.valueOf(device.get("sn"))
                 : (binding == null ? null : binding.getMemberRef());
@@ -633,24 +683,50 @@ public class GroupService {
             }
             finalName = name.trim();
         }
-        Long same = groupMapper.selectCount(new LambdaQueryWrapper<ResGroup>()
-                .eq(ResGroup::getName, finalName)
-                .eq(parentId == null, ResGroup::getParentId, null)
-                .eq(parentId != null, ResGroup::getParentId, parentId));
+        LambdaQueryWrapper<ResGroup> dupQw = new LambdaQueryWrapper<ResGroup>()
+                .eq(ResGroup::getName, finalName);
+        if (parentId == null) {
+            dupQw.isNull(ResGroup::getParentId);
+        } else {
+            dupQw.eq(ResGroup::getParentId, parentId);
+        }
+        Long same = groupMapper.selectCount(dupQw);
         if (same != null && same > 0) {
             return "同级已有同名分组：" + finalName;
+        }
+        // 一级分组防护：业务规范一个省份只建一个 level1 分组、优先绑定 civilCode，防止同省叠加导致地图统计虚高
+        if (parentId == null) {
+            String newProvinceKey = provinceKeyOf(civilCode, finalName);
+            List<ResGroup> level1 = groupMapper.selectList(new LambdaQueryWrapper<ResGroup>()
+                    .isNull(ResGroup::getParentId));
+            for (ResGroup g : level1) {
+                if (newProvinceKey.equals(provinceKeyOf(g.getCivilCode(), g.getName()))) {
+                    return "该省份已存在一级分组「" + g.getName() + "」：一个省份只允许建一个一级分组";
+                }
+            }
         }
         ResGroup group = new ResGroup();
         group.setParentId(parentId);
         group.setCivilCode(civilCode == null || civilCode.isBlank() ? null : civilCode);
         group.setName(finalName);
-        group.setSort(same == null ? 0 : same.intValue());
+        group.setSort(0);
         group.setCreatedBy(operator);
         group.setCreatedAt(LocalDateTime.now());
         groupMapper.insert(group);
         operLogService.log("分组", "新建分组", "「" + finalName + "」" + (parentId == null ? "（根节点下）" : "（父节点 id=" + parentId + "）") + "，创建人=" + operator);
         Logs.info(Logs.Module.GROUP, "新建分组", "名称", finalName, "创建人", operator);
         return null;
+    }
+
+    /** 一级分组归一省份名：优先取 civilCode 对应区划名，无有效区划时用分组名（用于同省唯一性校验）。 */
+    private String provinceKeyOf(String civilCode, String name) {
+        if (civilCode != null && !civilCode.isBlank()) {
+            CivilCodeNode civil = civilCodeService.node(civilCode.trim());
+            if (civil != null) {
+                return civil.getName();
+            }
+        }
+        return name;
     }
 
     /** 重命名分组 */
@@ -670,10 +746,34 @@ public class GroupService {
         if (name == null || name.isBlank()) {
             return "分组名称不能为空";
         }
-        group.setName(name.trim());
+        String trimmed = name.trim();
+        LambdaQueryWrapper<ResGroup> dupQw = new LambdaQueryWrapper<ResGroup>()
+                .eq(ResGroup::getName, trimmed)
+                .ne(ResGroup::getId, id);
+        if (group.getParentId() == null) {
+            dupQw.isNull(ResGroup::getParentId);
+        } else {
+            dupQw.eq(ResGroup::getParentId, group.getParentId());
+        }
+        Long dup = groupMapper.selectCount(dupQw);
+        if (dup != null && dup > 0) {
+            return "同级已有同名分组：" + trimmed;
+        }
+        // 一级分组防护：重命名不得使本分组与其它一级分组归一到同一省份
+        if (group.getParentId() == null) {
+            String newProvinceKey = provinceKeyOf(group.getCivilCode(), trimmed);
+            List<ResGroup> level1 = groupMapper.selectList(new LambdaQueryWrapper<ResGroup>()
+                    .isNull(ResGroup::getParentId));
+            for (ResGroup g : level1) {
+                if (!g.getId().equals(id) && newProvinceKey.equals(provinceKeyOf(g.getCivilCode(), g.getName()))) {
+                    return "该省份已存在一级分组「" + g.getName() + "」：一个省份只允许建一个一级分组";
+                }
+            }
+        }
+        group.setName(trimmed);
         groupMapper.updateById(group);
-        operLogService.log("分组", "重命名分组", "id=" + id + " 「" + name.trim() + "」");
-        Logs.info(Logs.Module.GROUP, "重命名分组", "id", id, "新名称", name.trim());
+        operLogService.log("分组", "重命名分组", "id=" + id + " 「" + trimmed + "」");
+        Logs.info(Logs.Module.GROUP, "重命名分组", "id", id, "新名称", trimmed);
         return null;
     }
 
@@ -755,6 +855,27 @@ public class GroupService {
         if (!refExists(groupRef)) {
             return "归属分组不存在：" + groupRef;
         }
+        LoginUser currentUser = UserContext.get();
+        long memberId = 0L;
+        if (MEMBER_TYPE_OLT.equals(type)) {
+            try {
+                memberId = Long.parseLong(memberRef.trim());
+            } catch (NumberFormatException e) {
+                return "OLT 设备标识不合法：" + memberRef;
+            }
+            if (currentUser != null && !deviceAclService.allowed(currentUser, memberId, "update")) {
+                return "无该 OLT 设备的归属调整权限";
+            }
+            OltDevice dev = oltDeviceMapper.selectById(memberId);
+            if (dev == null || (dev.getDeleted() != null && dev.getDeleted() == 1)) {
+                return "OLT 设备不存在或已删除";
+            }
+            if (label == null || label.isBlank()) {
+                label = dev.getName();
+            }
+        } else if (currentUser != null && !deviceAclService.allowedOnu(currentUser, memberRef, "update")) {
+            return "无该光猫的归属调整权限";
+        }
         Long count = memberMapper.selectCount(new LambdaQueryWrapper<GroupMember>()
                 .eq(GroupMember::getMemberType, type)
                 .eq(GroupMember::getMemberRef, memberRef));
@@ -764,11 +885,13 @@ public class GroupService {
         GroupMember member = new GroupMember();
         member.setGroupRef(groupRef);
         member.setMemberType(type);
-        member.setMemberId(0L);
+        member.setMemberId(memberId);
         member.setMemberRef(memberRef);
         member.setMemberLabel(label);
+        member.setCreatedBy(currentUser == null ? null : currentUser.getUsername());
         member.setCreatedAt(LocalDateTime.now());
         memberMapper.insert(member);
+        operLogService.log("分组", "设备归属", "类型=" + type + "，标识=" + memberRef + " → " + groupRef);
         Logs.info(Logs.Module.GROUP, "设备归属", "类型", type, "标识", memberRef, "分组", groupRef);
         return null;
     }
@@ -781,6 +904,10 @@ public class GroupService {
     private String doMove(String targetRef, Long oltId, String operator) {
         if (!refExists(targetRef)) {
             return "目标分组不存在";
+        }
+        LoginUser currentUser = UserContext.get();
+        if (currentUser != null && !deviceAclService.allowed(currentUser, oltId, "update")) {
+            return "无该 OLT 设备的归属移动权限";
         }
         OltDevice device = oltDeviceMapper.selectById(oltId);
         if (device == null || (device.getDeleted() != null && device.getDeleted() == 1)) {
@@ -842,6 +969,10 @@ public class GroupService {
             } catch (NumberFormatException e) {
                 return "OLT 设备标识不合法：" + memberRef;
             }
+        }
+        LoginUser currentUser = UserContext.get();
+        if (currentUser != null && !deviceAclService.allowedOnu(currentUser, memberRef, "update")) {
+            return "无该光猫的归属移动权限";
         }
         GroupMember existing = memberMapper.selectOne(new LambdaQueryWrapper<GroupMember>()
                 .eq(GroupMember::getMemberType, type)

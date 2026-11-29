@@ -8,6 +8,7 @@ package com.PilotACS.cpe.soap;
 
 import com.PilotACS.cpe.model.CpeParam;
 import com.PilotACS.cpe.model.SoapMessage;
+import com.PilotACS.common.log.Logs;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
@@ -21,8 +22,6 @@ import java.util.List;
 
 /** CPE → ACS 的 SOAP 报文解析（Inform、各 RPC 响应、Fault、TransferComplete） */
 public final class SoapParser {
-
-    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(SoapParser.class);
 
     private static final String XSI_NS = "http://www.w3.org/2001/XMLSchema-instance";
 
@@ -291,7 +290,7 @@ public final class SoapParser {
             // 剥离非法字符后重试一次，避免一颗坏参数毁掉整个会话
             String cleaned = stripInvalidXmlChars(xml);
             if (cleaned.length() != xml.length()) {
-                LOG.info("报文含非法 XML 控制字符，已剥离 {} 个后重试解析", xml.length() - cleaned.length());
+                Logs.info(Logs.Module.CPE_ONLINE, "报文含非法 XML 控制字符，已剥离 {} 个后重试解析", xml.length() - cleaned.length());
                 try {
                     return parseDoc(cleaned);
                 } catch (Exception second) {

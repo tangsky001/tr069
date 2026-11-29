@@ -58,7 +58,13 @@ public final class Logs {
         /** 光猫 → 工单：工单台账初始化等 */
         CPE_WORKLIST("光猫", "工单"),
         /** SIP 软交换：注册、呼叫、RTP 媒体、录音 */
-        SIP("SIP", null);
+        SIP("SIP", null),
+        /** 配置模板（意图解析、模板下发引擎） */
+        TEMPLATE("配置模板", null),
+        /** 业务模板（整包编排下发） */
+        BIZ("业务模板", null),
+        /** 工单（建单、调度、下发引擎） */
+        WORKLIST("工单", null);
 
         private final String label;
         private final String child;

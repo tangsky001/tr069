@@ -12,31 +12,39 @@ import com.PilotACS.common.security.RequiresPermission;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
-import java.util.HexFormat;
-import java.util.concurrent.ConcurrentHashMap;
-import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** 在线升级：检查版本 → 多线程下载 → 确认重启 / 取消回滚 */
 @RestController
@@ -45,8 +53,9 @@ import java.util.concurrent.atomic.AtomicLong;
 @RequiresPermission("upgrade:view")
 public class UpgradeController {
 
-    /** 升级服务器地址 */
-    private static final String UPGRADE_SERVER_BASE = "http://total.i-ddns.com:11236";
+    /** 升级服务器地址（可通过配置覆盖） */
+    @Value("${acs.upgrade.server-base:http://total.i-ddns.com:11236}")
+    private String upgradeServerBase;
 
     /** 下载体积上限 */
     private static final long MAX_DOWNLOAD_SIZE = 512L * 1024 * 1024;
@@ -60,10 +69,25 @@ public class UpgradeController {
     /** 多线程下载线程数 */
     private static final int THREAD_COUNT = 4;
 
-    private static final AtomicLong DOWNLOAD_TOTAL = new AtomicLong(0);
-    private static final AtomicLong DOWNLOAD_LOADED = new AtomicLong(0);
-    private static volatile String DOWNLOAD_STATUS = "idle"; // idle/running/done/error
-    private static volatile String DOWNLOAD_ERROR = "";
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    /** 下载状态锁：保护状态字段与任务引用的一致性 */
+    private final Object stateLock = new Object();
+
+    private final AtomicLong downloadTotal = new AtomicLong(0);
+    private final AtomicLong downloadLoaded = new AtomicLong(0);
+    private volatile String downloadStatus = "idle"; // idle/running/done/error
+    private volatile String downloadError = "";
+
+    /** 当前运行中的下载任务，用于取消 */
+    private final AtomicReference<Future<?>> activeDownload = new AtomicReference<>();
+
+    /** 下载执行器：单线程串行，避免并发下载互相干扰 */
+    private final ExecutorService downloadRunner = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "upgrade-runner");
+        t.setDaemon(true);
+        return t;
+    });
 
     /** 期望 SHA-256 缓存 */
     private static final ConcurrentHashMap<String, String> EXPECTED_SHA256 = new ConcurrentHashMap<>();
@@ -72,6 +96,16 @@ public class UpgradeController {
             .connectTimeout(Duration.ofSeconds(10))
             .version(HttpClient.Version.HTTP_1_1)
             .build();
+
+    /** 应用关闭时取消下载任务并释放线程资源 */
+    @PreDestroy
+    public void shutdown() {
+        Future<?> f = activeDownload.getAndSet(null);
+        if (f != null) {
+            f.cancel(true);
+        }
+        downloadRunner.shutdownNow();
+    }
 
     /** 检查是否有可升级的版本 */
     @GetMapping("/check")
@@ -82,18 +116,17 @@ public class UpgradeController {
 
         try {
             HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(UPGRADE_SERVER_BASE + "/api/version/latest?serverId=" + SERVER_ID))
+                    .uri(URI.create(upgradeServerBase + "/api/version/latest?serverId=" + SERVER_ID))
                     .timeout(Duration.ofSeconds(10))
                     .GET()
                     .build();
             HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() == 200) {
-                ObjectMapper mapper = new ObjectMapper();
-                JsonNode root = mapper.readTree(resp.body());
+                JsonNode root = JSON.readTree(resp.body());
                 if (root.path("code").asInt() == 200 && root.has("data")) {
                     JsonNode ver = root.get("data");
                     String serverVersion = ver.path("version").asText();
-                    String downloadUrl = UPGRADE_SERVER_BASE + "/api/version/download/" + ver.path("id").asLong();
+                    String downloadUrl = upgradeServerBase + "/api/version/download/" + ver.path("id").asLong();
                     data.put("serverVersion", serverVersion);
                     data.put("description", ver.path("description").asText(null));
                     data.put("fileSize", ver.path("fileSize").asLong(0));
@@ -127,103 +160,122 @@ public class UpgradeController {
             @RequestParam(value = "sha256", required = false) String sha256) {
 
         Map<String, Object> data = new LinkedHashMap<>();
-        String allowedPrefix = UPGRADE_SERVER_BASE + "/api/version/download/";
+        String allowedPrefix = upgradeServerBase + "/api/version/download/";
         if (downloadUrl == null || !downloadUrl.startsWith(allowedPrefix)) {
             return Result.fail("downloadUrl 非法：仅允许升级服务器地址 " + allowedPrefix);
         }
         if (fileSize < 0 || fileSize > MAX_DOWNLOAD_SIZE) {
             return Result.fail("fileSize 超限：最大支持 " + (MAX_DOWNLOAD_SIZE / 1024 / 1024) + "MB");
         }
-        if ("running".equals(DOWNLOAD_STATUS)) {
-            data.put("success", false);
-            data.put("message", "下载任务正在进行中，请勿重复触发");
-            return Result.ok(data);
+        // 缓存的期望值优先，其次使用请求传入值
+        String expectedSha = EXPECTED_SHA256.get(downloadUrl);
+        if ((expectedSha == null || expectedSha.isBlank()) && sha256 != null && !sha256.isBlank()) {
+            expectedSha = sha256.trim().toLowerCase();
         }
-        String expectedSha = sha256 != null && !sha256.isBlank()
-                ? sha256.trim().toLowerCase() : EXPECTED_SHA256.get(downloadUrl);
+        String finalExpectedSha = expectedSha;
 
-        DOWNLOAD_STATUS = "running";
-        DOWNLOAD_ERROR = "";
-        DOWNLOAD_TOTAL.set(fileSize);
-        DOWNLOAD_LOADED.set(0);
-
-        CompletableFuture.runAsync(() -> {
-            String savePath = jarPath();
-            String bakPath = savePath + ".bak";
-            try {
-                File oldJar = new File(savePath);
-                File bakJar = new File(bakPath);
-                if (oldJar.exists()) {
-                    if (bakJar.exists()) bakJar.delete();
-                    oldJar.renameTo(bakJar);
-                    Logs.info(Logs.Module.UPGRADE, "旧版本已备份", "路径", bakPath);
-                }
-
-                if (fileSize > 0) {
-                    long chunkSize = (fileSize + THREAD_COUNT - 1) / THREAD_COUNT;
-                    byte[][] chunks = new byte[THREAD_COUNT][];
-                    ExecutorService pool = Executors.newFixedThreadPool(THREAD_COUNT);
-                    java.util.List<Future<byte[]>> futures = new java.util.ArrayList<>();
-
-                    for (int i = 0; i < THREAD_COUNT; i++) {
-                        final int idx = i;
-                        final long start = (long) idx * chunkSize;
-                        final long end = Math.min(start + chunkSize - 1, fileSize - 1);
-                        futures.add(pool.submit(() -> downloadChunk(downloadUrl, start, end)));
-                    }
-                    for (int i = 0; i < THREAD_COUNT; i++) {
-                        chunks[i] = futures.get(i).get();
-                    }
-                    pool.shutdown();
-
-                    try (FileOutputStream fos = new FileOutputStream(savePath)) {
-                        for (byte[] chunk : chunks) {
-                            fos.write(chunk);
-                        }
-                    }
-                } else {
-                    HttpRequest req = HttpRequest.newBuilder()
-                            .uri(URI.create(downloadUrl))
-                            .timeout(Duration.ofMinutes(5))
-                            .GET()
-                            .build();
-                    HttpResponse<InputStream> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
-                    if (resp.statusCode() != 200) {
-                        throw new RuntimeException("HTTP " + resp.statusCode());
-                    }
-                    long contentLen = resp.headers().firstValueAsLong("content-length").orElse(0);
-                    if (contentLen > 0) DOWNLOAD_TOTAL.set(contentLen);
-                    try (InputStream in = resp.body();
-                         FileOutputStream fos = new FileOutputStream(savePath)) {
-                        byte[] buf = new byte[8192];
-                        int read;
-                        while ((read = in.read(buf)) != -1) {
-                            fos.write(buf, 0, read);
-                            DOWNLOAD_LOADED.addAndGet(read);
-                        }
-                    }
-                }
-
-                verifyUpgradePackage(new File(savePath), expectedSha);
-
-                DOWNLOAD_STATUS = "done";
-                Logs.info(Logs.Module.UPGRADE, "下载完成", "路径", savePath,
-                        "sha256", expectedSha == null ? "未提供期望值，仅校验 jar 结构" : "校验通过");
-            } catch (Exception e) {
-                DOWNLOAD_STATUS = "error";
-                DOWNLOAD_ERROR = e.getMessage();
-                Logs.error(Logs.Module.UPGRADE, "下载失败", "原因", e.getMessage());
-                restoreBackup();
+        synchronized (stateLock) {
+            if ("running".equals(downloadStatus)) {
+                data.put("success", false);
+                data.put("message", "下载任务正在进行中，请勿重复触发");
+                return Result.ok(data);
             }
-        });
+            downloadStatus = "running";
+            downloadError = "";
+            downloadTotal.set(fileSize);
+            downloadLoaded.set(0);
+            Future<?> future = downloadRunner.submit(() -> runDownload(downloadUrl, fileSize, finalExpectedSha));
+            activeDownload.set(future);
+        }
 
         data.put("success", true);
         data.put("message", "下载任务已启动");
         return Result.ok(data);
     }
 
-    /** 下载一个分片 */
-    private byte[] downloadChunk(String url, long start, long end) throws Exception {
+    /** 下载主流程：下载到 .part 临时文件，校验通过后原子替换正式包 */
+    private void runDownload(String downloadUrl, long fileSize, String expectedSha) {
+        String savePath = jarPath();
+        File partFile = new File(savePath + ".part");
+        try {
+            if (partFile.exists() && !partFile.delete()) {
+                throw new IOException("无法清理旧暂存文件");
+            }
+            if (fileSize > 0) {
+                downloadChunkedToFile(downloadUrl, fileSize, partFile);
+            } else {
+                downloadSingleToFile(downloadUrl, partFile);
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("下载已取消");
+            }
+            verifyUpgradePackage(partFile, expectedSha);
+            synchronized (stateLock) {
+                if (!"running".equals(downloadStatus)) {
+                    // 任务已被取消，放弃本次结果
+                    partFile.delete();
+                    return;
+                }
+                swapIntoPlace(partFile, new File(savePath));
+                downloadStatus = "done";
+            }
+            Logs.info(Logs.Module.UPGRADE, "下载完成", "路径", savePath,
+                    "sha256", expectedSha == null ? "未提供期望值，仅校验 jar 结构" : "校验通过");
+        } catch (Exception e) {
+            partFile.delete();
+            synchronized (stateLock) {
+                // 已被取消时不覆盖 idle 状态
+                if ("running".equals(downloadStatus)) {
+                    downloadStatus = "error";
+                    downloadError = e.getMessage() == null ? "下载失败" : e.getMessage();
+                }
+            }
+            Logs.error(Logs.Module.UPGRADE, "下载失败", "原因", e.getMessage());
+        } finally {
+            activeDownload.set(null);
+        }
+    }
+
+    /** 多线程分片下载：各分片直接写入暂存文件对应偏移，避免整包驻留内存 */
+    private void downloadChunkedToFile(String downloadUrl, long fileSize, File partFile) throws Exception {
+        try (RandomAccessFile raf = new RandomAccessFile(partFile, "rw")) {
+            raf.setLength(fileSize);
+        }
+        long chunkSize = (fileSize + THREAD_COUNT - 1) / THREAD_COUNT;
+        ExecutorService pool = Executors.newFixedThreadPool(THREAD_COUNT, r -> {
+            Thread t = new Thread(r, "upgrade-chunk");
+            t.setDaemon(true);
+            return t;
+        });
+        List<Future<Object>> futures = new ArrayList<>();
+        try {
+            for (int i = 0; i < THREAD_COUNT; i++) {
+                long start = (long) i * chunkSize;
+                if (start >= fileSize) {
+                    break;
+                }
+                long end = Math.min(start + chunkSize - 1, fileSize - 1);
+                futures.add(pool.submit(() -> {
+                    downloadChunkToFile(downloadUrl, start, end, partFile);
+                    return null;
+                }));
+            }
+            for (Future<?> future : futures) {
+                future.get();
+            }
+        } catch (Exception e) {
+            for (Future<?> future : futures) {
+                future.cancel(true);
+            }
+            throw e;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /** 下载一个分片并写入暂存文件指定区间 */
+    private void downloadChunkToFile(String url, long start, long end, File partFile) throws Exception {
+        long expectedLen = end - start + 1;
         HttpRequest req = HttpRequest.newBuilder()
                 .uri(URI.create(url))
                 .timeout(Duration.ofMinutes(5))
@@ -231,18 +283,84 @@ public class UpgradeController {
                 .GET()
                 .build();
         HttpResponse<InputStream> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
-        if (resp.statusCode() != 206 && resp.statusCode() != 200) {
-            throw new RuntimeException("HTTP " + resp.statusCode());
-        }
         try (InputStream in = resp.body()) {
-            byte[] buf = new byte[8192];
-            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-            int read;
-            while ((read = in.read(buf)) != -1) {
-                bos.write(buf, 0, read);
-                DOWNLOAD_LOADED.addAndGet(read);
+            int status = resp.statusCode();
+            // 非 0 偏移的分片若返回 200，说明服务端忽略 Range，内容是整包，必须判为失败
+            if (status != 206 && (status != 200 || start != 0)) {
+                throw new IOException("分片下载 HTTP " + status);
             }
-            return bos.toByteArray();
+            try (RandomAccessFile raf = new RandomAccessFile(partFile, "rw")) {
+                raf.seek(start);
+                byte[] buf = new byte[8192];
+                int read;
+                long written = 0;
+                while ((read = in.read(buf)) != -1) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new InterruptedException("分片下载已取消");
+                    }
+                    written += read;
+                    if (written > expectedLen || downloadLoaded.addAndGet(read) > MAX_DOWNLOAD_SIZE) {
+                        throw new IOException("下载体积超出上限");
+                    }
+                    raf.write(buf, 0, read);
+                }
+                if (written != expectedLen) {
+                    throw new IOException("分片长度不匹配: 期望 " + expectedLen + " 实际 " + written);
+                }
+            }
+        }
+    }
+
+    /** 未知体积时整包流式下载到暂存文件 */
+    private void downloadSingleToFile(String downloadUrl, File partFile) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(downloadUrl))
+                .timeout(Duration.ofMinutes(5))
+                .GET()
+                .build();
+        HttpResponse<InputStream> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
+        try (InputStream in = resp.body()) {
+            if (resp.statusCode() != 200) {
+                throw new IOException("HTTP " + resp.statusCode());
+            }
+            long contentLen = resp.headers().firstValueAsLong("content-length").orElse(0);
+            if (contentLen > MAX_DOWNLOAD_SIZE) {
+                throw new IOException("升级包体积超过上限");
+            }
+            if (contentLen > 0) {
+                downloadTotal.set(contentLen);
+            }
+            try (FileOutputStream fos = new FileOutputStream(partFile)) {
+                byte[] buf = new byte[8192];
+                int read;
+                long total = 0;
+                while ((read = in.read(buf)) != -1) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new InterruptedException("下载已取消");
+                    }
+                    total += read;
+                    if (total > MAX_DOWNLOAD_SIZE) {
+                        throw new IOException("升级包体积超过上限");
+                    }
+                    fos.write(buf, 0, read);
+                    downloadLoaded.addAndGet(read);
+                }
+            }
+        }
+    }
+
+    /** 校验通过后备份旧包并原子替换，替换失败时退化为普通覆盖 */
+    private void swapIntoPlace(File verifiedPart, File targetJar) throws IOException {
+        Path targetPath = targetJar.toPath();
+        Path bakPath = Path.of(targetJar.getAbsolutePath() + ".bak");
+        if (Files.exists(targetPath)) {
+            Files.copy(targetPath, bakPath, StandardCopyOption.REPLACE_EXISTING);
+            Logs.info(Logs.Module.UPGRADE, "旧版本已备份", "路径", bakPath.toString());
+        }
+        try {
+            Files.move(verifiedPart.toPath(), targetPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException atomicUnsupported) {
+            Files.move(verifiedPart.toPath(), targetPath, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
@@ -250,15 +368,16 @@ public class UpgradeController {
     @GetMapping("/progress")
     public Result<Map<String, Object>> progress() {
         Map<String, Object> data = new LinkedHashMap<>();
-        long loaded = DOWNLOAD_LOADED.get();
-        long total = DOWNLOAD_TOTAL.get();
+        long loaded = downloadLoaded.get();
+        long total = downloadTotal.get();
         int percent = (total > 0) ? (int) Math.min(100, loaded * 100 / total) : 0;
-        data.put("status", DOWNLOAD_STATUS);
+        String status = downloadStatus;
+        data.put("status", status);
         data.put("loaded", loaded);
         data.put("total", total);
         data.put("percent", percent);
-        if ("error".equals(DOWNLOAD_STATUS)) {
-            data.put("error", DOWNLOAD_ERROR);
+        if ("error".equals(status)) {
+            data.put("error", downloadError);
         }
         return Result.ok(data);
     }
@@ -272,56 +391,75 @@ public class UpgradeController {
         if (file == null || file.isEmpty()) {
             return Result.fail("请选择要上传的JAR文件");
         }
+        if (file.getSize() > MAX_DOWNLOAD_SIZE) {
+            return Result.fail("文件大小超过上限");
+        }
         String originalName = file.getOriginalFilename();
         if (originalName == null || !originalName.endsWith(".jar")) {
             return Result.fail("只允许上传 .jar 文件");
         }
-        try {
-            String savePath = jarPath();
-            String bakPath = savePath + ".bak";
-            File oldJar = new File(savePath);
-            File bakJar = new File(bakPath);
-            if (oldJar.exists()) {
-                if (bakJar.exists()) bakJar.delete();
-                oldJar.renameTo(bakJar);
+        synchronized (stateLock) {
+            if ("running".equals(downloadStatus)) {
+                return Result.fail("当前有正在进行的下载升级任务，请先取消或等待完成");
             }
-            file.transferTo(new File(savePath).toPath());
-            verifyUpgradePackage(new File(savePath),
-                    sha256 == null || sha256.isBlank() ? null : sha256.trim().toLowerCase());
-            data.put("success", true);
-            data.put("message", "上传成功，文件已保存为 " + JAR_NAME);
-            data.put("path", savePath);
-            data.put("size", new File(savePath).length());
-            data.put("sha256", sha256OfFile(new File(savePath)));
-            DOWNLOAD_STATUS = "done";
-        } catch (Exception e) {
-            Logs.error(Logs.Module.UPGRADE, "上传保存文件失败", e);
-            restoreBackup();
-            return Result.fail("保存文件失败: " + e.getMessage());
+            String savePath = jarPath();
+            File partFile = new File(savePath + ".upload.part");
+            try {
+                // 先写临时文件，校验通过后再替换正式包，避免上传失败破坏现有版本
+                file.transferTo(partFile.toPath());
+                verifyUpgradePackage(partFile,
+                        sha256 == null || sha256.isBlank() ? null : sha256.trim().toLowerCase());
+                String actualSha = sha256OfFile(partFile);
+                long size = partFile.length();
+                swapIntoPlace(partFile, new File(savePath));
+                data.put("success", true);
+                data.put("message", "上传成功，文件已保存为 " + JAR_NAME);
+                data.put("path", savePath);
+                data.put("size", size);
+                data.put("sha256", actualSha);
+                downloadStatus = "done";
+            } catch (Exception e) {
+                partFile.delete();
+                Logs.error(Logs.Module.UPGRADE, "上传保存文件失败", e);
+                return Result.fail("保存文件失败: " + e.getMessage());
+            }
         }
         return Result.ok(data);
     }
 
-    /** 取消升级并回滚备份 */
+    /** 取消升级任务并回滚备份 */
     @PostMapping("/cancel")
     @RequiresPermission("upgrade:update")
     public Result<Map<String, Object>> cancel() {
-        DOWNLOAD_STATUS = "idle";
-        DOWNLOAD_ERROR = "";
-        DOWNLOAD_TOTAL.set(0);
-        DOWNLOAD_LOADED.set(0);
-        boolean restored = restoreBackup();
+        boolean restored;
+        synchronized (stateLock) {
+            Future<?> runningTask = activeDownload.getAndSet(null);
+            if (runningTask != null) {
+                runningTask.cancel(true);
+            }
+            downloadStatus = "idle";
+            downloadError = "";
+            downloadTotal.set(0);
+            downloadLoaded.set(0);
+            new File(jarPath() + ".part").delete();
+            restored = restoreBackup();
+        }
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("success", true);
         data.put("restored", restored);
-        data.put("message", restored ? "已恢复备份文件" : "无备份文件需要恢复");
+        data.put("message", restored ? "已恢复备份文件" : "已取消升级任务");
         return Result.ok(data);
     }
 
-    /** 确认升级：退出进程 */
+    /** 确认升级：退出进程（保留 .bak 备份供回滚） */
     @PostMapping("/restart")
     @RequiresPermission("upgrade:update")
     public Result<Map<String, Object>> restart() {
+        synchronized (stateLock) {
+            if ("running".equals(downloadStatus)) {
+                return Result.fail("升级包正在下载中，请等待校验完成后再重启");
+            }
+        }
         String jarPath = jarPath();
         if (!new File(jarPath).exists()) {
             return Result.fail("未找到升级包 " + JAR_NAME + "，请先下载或上传升级包");
@@ -334,13 +472,7 @@ public class UpgradeController {
                 Thread.sleep(2000);
             } catch (InterruptedException ignored) {
             }
-            String bakPath = jarPath + ".bak";
-            File bakJar = new File(bakPath);
-            if (bakJar.exists()) {
-                bakJar.delete();
-                Logs.info(Logs.Module.UPGRADE, "已删除备份文件", "路径", bakPath);
-            }
-            Logs.info(Logs.Module.UPGRADE, "收到确认升级指令，进程即将退出");
+            Logs.info(Logs.Module.UPGRADE, "收到确认升级指令，进程即将退出（保留 .bak 备份供回滚）");
             System.exit(0);
         });
         return Result.ok(data);

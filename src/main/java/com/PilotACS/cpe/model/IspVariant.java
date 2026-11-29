@@ -11,7 +11,7 @@ public enum IspVariant {
     /** 移动定制 */
     CM("CM", "移动", "X_CM-", "X_CMCC_"),
     /** 电信定制 */
-    CT("CT", "电信", "X_CT-COM_"),
+    CT("CT", "电信", "X_CT-COM_", "X_CTC_", "X_CT-COM"),
     /** 联通定制 */
     CU("CU", "联通", "X_CU_", "X_CU-COM_"),
     /** 广电定制 */
@@ -60,6 +60,11 @@ public enum IspVariant {
         return prefixes.stream().anyMatch(p -> upper.contains(p.toUpperCase()));
     }
 
+    /** 是否运营商定制版（区别于厂商通用版/标准版） */
+    public boolean isCarrier() {
+        return this == CM || this == CT || this == CU || this == CNB;
+    }
+
     /** 短码/别名 → 归属；不认识返回 null */
     public static IspVariant of(String raw) {
         if (raw == null || raw.isBlank()) {
@@ -103,30 +108,41 @@ public enum IspVariant {
         return out;
     }
 
-    /** 按参数路径识别归属；无私有前缀返回 null（标准节点） */
+    /** 按参数路径识别归属；无私有前缀返回 null（标准节点）；运营商定制优先于厂商通用版 */
     public static IspVariant ofPath(String path) {
         if (path == null || path.isBlank()) {
             return null;
         }
-        IspVariant best = null;
-        int bestLen = 0;
+        String upperPath = path.toUpperCase();
+        IspVariant bestCarrier = null;
+        int bestCarrierLen = 0;
+        IspVariant bestVendor = null;
+        int bestVendorLen = 0;
         for (IspVariant v : values()) {
             for (String p : v.prefixes) {
                 String upper = p.toUpperCase();
-                if (path.toUpperCase().contains(upper) && upper.length() > bestLen) {
-                    best = v;
-                    bestLen = upper.length();
+                if (!upperPath.contains(upper)) {
+                    continue;
+                }
+                if (v.isCarrier()) {
+                    if (upper.length() > bestCarrierLen) {
+                        bestCarrier = v;
+                        bestCarrierLen = upper.length();
+                    }
+                } else if (upper.length() > bestVendorLen) {
+                    bestVendor = v;
+                    bestVendorLen = upper.length();
                 }
             }
         }
-        return best;
+        return bestCarrier != null ? bestCarrier : bestVendor;
     }
 
     private static Map<String, IspVariant> build() {
         Map<String, IspVariant> m = new LinkedHashMap<>();
-        put(m, CM, "CM", "CMCC", "MOBILE", "YD");
-        put(m, CT, "CT", "TELECOM", "DX");
-        put(m, CU, "CU", "UNICOM", "LT");
+        put(m, CM, "CM", "CMCC", "MOBILE", "YD", "CHINAMOBILE");
+        put(m, CT, "CT", "TC", "CTCC", "TELECOM", "DX", "CHINATELECOM");
+        put(m, CU, "CU", "CUCC", "UNICOM", "LT", "CHINAUNICOM");
         put(m, CNB, "CNB", "CBN", "GD", "BROADCAST");
         put(m, HW, "HW", "HUAWEI");
         put(m, ZX, "ZX", "ZTE");

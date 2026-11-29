@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -44,6 +45,17 @@ public class RealtimeLogAppender extends AppenderBase<ILoggingEvent> {
         setName("RealtimeLogWsAppender");
         root.addAppender(this);
         start();
+    }
+
+    /** 服务关闭时从根 Logger 摘除，避免停机阶段再往 WebSocket 推日志 */
+    @PreDestroy
+    public void detach() {
+        try {
+            Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+            root.detachAppender(this);
+            stop();
+        } catch (Exception ignored) {
+        }
     }
 
     @Override

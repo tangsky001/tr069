@@ -8,18 +8,22 @@ package com.PilotACS.cpe.service;
 
 import com.PilotACS.cpe.config.CpeProperties;
 import com.PilotACS.cpe.model.CpeParam;
+import com.PilotACS.cpe.model.DeviceData;
 import com.PilotACS.cpe.model.IspVariant;
 import com.PilotACS.cpe.rpc.TaskPlanner;
 import com.PilotACS.cpe.session.CwmpSession;
 import com.PilotACS.cpe.store.CpeStore;
+import com.PilotACS.common.exception.BusinessException;
 import com.PilotACS.common.log.Logs;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -54,11 +58,17 @@ public class ModelProfileService {
                 return null;
             }
             String isp = str(device.get("isp"));
-            if (isp != null && !isp.isBlank()) {
-                return isp;
+            // 台账里的运营商只有是明确的运营商定制码才直接采信；
+            // 厂商通用版/乱值（HW/ZX/未知串）不能当运营商结论，继续从参数识别
+            IspVariant knownVar = IspVariant.of(isp);
+            if (knownVar != null && knownVar.isCarrier()) {
+                return knownVar.code();
             }
             Map<String, CpeParam> params = store.loadParams(sn);
-            String hit = detectIspFromPaths(sn, params.keySet());
+            String hit = detectIspFromParams(sn, params);
+            if (hit == null && isp != null && !isp.isBlank()) {
+                return IspVariant.canonical(isp);
+            }
             if (hit == null) {
                 Set<String> samples = new LinkedHashSet<>();
                 for (String path : params.keySet()) {
@@ -82,7 +92,30 @@ public class ModelProfileService {
         }
     }
 
-    /** 从参数路径识别运营商并回填 */
+    /** 从参数值识别运营商：华为/中兴的 OperatorID 值字段是实锤，优先于路径猜测 */
+    public String detectIspFromParams(String sn, Map<String, CpeParam> params) {
+        if (params == null || params.isEmpty()) {
+            return null;
+        }
+        for (Map.Entry<String, CpeParam> e : params.entrySet()) {
+            CpeParam v = e.getValue();
+            if (v == null || v.value() == null || v.value().isBlank()) {
+                continue;
+            }
+            String p = e.getKey();
+            if (!p.endsWith(".X_HW_OperatorID") && !p.endsWith(".X_ZTE-COM_OperatorID")) {
+                continue;
+            }
+            IspVariant hit = IspVariant.of(v.value().trim());
+            if (hit != null && hit.isCarrier()) {
+                store.updateDeviceColumns(sn, Map.of("isp", hit.code()));
+                return hit.code();
+            }
+        }
+        return detectIspFromPaths(sn, params.keySet());
+    }
+
+    /** 从参数路径识别运营商并回填（多命中投票，避免单条误判；已确认运营商时通用版不覆盖） */
     public String detectIspFromPaths(String sn, java.util.Collection<String> paths) {
         if (paths == null || paths.isEmpty()) {
             return null;
@@ -90,18 +123,34 @@ public class ModelProfileService {
         try {
             Map<String, Object> device = store.findDevice(sn);
             String known = device == null ? null : str(device.get("isp"));
-            if (known != null && !known.isBlank()) {
-                return known;
+            IspVariant knownVar = IspVariant.of(known);
+            if (knownVar != null && knownVar.isCarrier()) {
+                return knownVar.code();
             }
-            IspVariant hit = null;
+            Map<IspVariant, Integer> carrierVotes = new EnumMap<>(IspVariant.class);
+            Map<IspVariant, Integer> vendorVotes = new EnumMap<>(IspVariant.class);
             for (String path : paths) {
-                hit = IspVariant.ofPath(path);
-                if (hit != null) {
-                    break;
+                IspVariant candidate = IspVariant.ofPath(path);
+                if (candidate == null) {
+                    continue;
+                }
+                if (candidate.isCarrier()) {
+                    carrierVotes.merge(candidate, 1, Integer::sum);
+                } else {
+                    vendorVotes.merge(candidate, 1, Integer::sum);
                 }
             }
+            // 运营商定制票优先于厂商通用版票；票数相同偏向电信（存量最多）
+            IspVariant hit = pickWinner(carrierVotes);
             if (hit == null) {
-                return null;
+                hit = pickWinner(vendorVotes);
+            }
+            if (hit == null) {
+                return known == null || known.isBlank() ? null : IspVariant.canonical(known);
+            }
+            // 台账已确认运营商时，通用版识别结果不覆盖
+            if (knownVar != null && !hit.isCarrier()) {
+                return knownVar.code();
             }
             store.updateDeviceColumns(sn, Map.of("isp", hit.code()));
             Logs.info(Logs.Module.CPE_PUSH, "按私有节点识别运营商", "sn", sn,
@@ -111,6 +160,25 @@ public class ModelProfileService {
             Logs.warn(Logs.Module.CPE_PUSH, "运营商识别回填失败", "sn", sn, "原因", e.toString());
             return null;
         }
+    }
+
+    /** 投票选胜者：票数最多者当选，平票偏电信 */
+    private static IspVariant pickWinner(Map<IspVariant, Integer> votes) {
+        if (votes.isEmpty()) {
+            return null;
+        }
+        IspVariant best = null;
+        int bestCount = -1;
+        for (Map.Entry<IspVariant, Integer> e : votes.entrySet()) {
+            IspVariant cand = e.getKey();
+            int count = e.getValue();
+            if (count <= bestCount && (count != bestCount || best != IspVariant.CT || cand == IspVariant.CT)) {
+                continue;
+            }
+            best = cand;
+            bestCount = count;
+        }
+        return best;
     }
 
     /** 会话结束调用：识别运营商，必要时排探测任务 */
@@ -130,12 +198,13 @@ public class ModelProfileService {
         }
         Map<String, CpeParam> stored = store.loadParams(sn);
         int count = Math.max(stored.size(), s.getData().all().size());
-        if (count >= FULL_TREE_MIN_PARAMS) {
-            // 全量探测只留给"首次适配"（树为空/不完整）。树已采全后：
-            // 全树 GPN + 几十批 GPV 会打满会话 255 个 RPC 预算，把同会话业务下发挤成排队；
-            // 空值叶子由 refreshBizInSession 的白名单内 GPV 补齐，不再为此重启全量探测。
+        // 全量探测只留给"首次适配"（树不完整，或树大但业务域全是空壳）。
+        // 树已采全且业务域有值后：
+        // 全树 GPN + 几十批 GPV 会打满会话 255 个 RPC 预算，把同会话业务下发挤成排队；
+        // 空值叶子由 refreshBizInSession 的白名单内 GPV 补齐，不再为此重启全量探测。
+        if (count >= FULL_TREE_MIN_PARAMS && !hasBizShell(stored)) {
             ispProbeDone.add(sn);
-            Logs.debug(Logs.Module.CPE_PUSH, "参数树已采全，跳过全量探测（仅首次适配做）",
+            Logs.debug(Logs.Module.CPE_PUSH, "参数树已采全且业务域无空壳，跳过全量探测（仅首次适配做）",
                     "sn", sn, "参数数", count);
             return;
         }
@@ -203,7 +272,7 @@ public class ModelProfileService {
         data.loadAll(params);
         String root = BusinessPaths.detectRoot(data, props.getDefaultRootNode());
         java.util.Set<String> out = new java.util.LinkedHashSet<>();
-        java.util.Set<String> bad = badParamNames.getOrDefault(sn, java.util.Set.of());
+        java.util.Set<String> bad = badParamsOf(sn);
         for (String br : BusinessPaths.businessRoots(root)) {
             for (Map.Entry<String, CpeParam> e : params.entrySet()) {
                 String p = e.getKey();
@@ -226,22 +295,107 @@ public class ModelProfileService {
         return list.size() > 512 ? list.subList(0, 512) : list;
     }
 
-    /** 设备不认的参数名集合 */
-    private final Map<String, java.util.Set<String>> badParamNames = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 设备不认的参数名集合（带过期时间，TTL 到期自动放行重新尝试） */
+    private final Map<String, java.util.Map<String, Long>> badParamNames = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 普通不认（9005 类）：一天后放行重试 */
+    private static final long BAD_PARAM_PERM_TTL_MS = 24 * 3600_000L;
+    /** 瞬时不认（资源/内部错误 9001/9002/9004）：十分钟后放行重试 */
+    private static final long BAD_PARAM_TRANSIENT_TTL_MS = 10 * 60_000L;
 
     /** 记住设备不认的参数名 */
     public void rememberBadParam(String sn, String name) {
-        if (sn != null && name != null) {
-            if (badParamNames.size() >= 50_000) {
-                badParamNames.clear();
+        if (sn == null || name == null || name.endsWith(".")) {
+            return;
+        }
+        if (badParamNames.size() >= 50_000 && !badParamNames.containsKey(sn)) {
+            // 粗粒度淘汰防膨胀
+            java.util.Iterator<String> it = badParamNames.keySet().iterator();
+            for (int i = 0; i < 1000 && it.hasNext(); i++) {
+                it.next();
+                it.remove();
             }
-            badParamNames.computeIfAbsent(sn, k -> java.util.concurrent.ConcurrentHashMap.newKeySet()).add(name);
+        }
+        badParamNames.computeIfAbsent(sn, k -> new java.util.concurrent.ConcurrentHashMap<String, Long>())
+                .put(name, System.currentTimeMillis() + BAD_PARAM_PERM_TTL_MS);
+    }
+
+    /** 记住设备不认的参数名（按故障码区分 TTL：资源类故障短 TTL） */
+    public void rememberBadParam(String sn, String name, int faultCode) {
+        if (sn == null || name == null || name.endsWith(".")) {
+            return;
+        }
+        long ttl = faultCode == 9001 || faultCode == 9002 || faultCode == 9004
+                ? BAD_PARAM_TRANSIENT_TTL_MS : BAD_PARAM_PERM_TTL_MS;
+        if (badParamNames.size() >= 50_000 && !badParamNames.containsKey(sn)) {
+            java.util.Iterator<String> it = badParamNames.keySet().iterator();
+            for (int i = 0; i < 1000 && it.hasNext(); i++) {
+                it.next();
+                it.remove();
+            }
+        }
+        badParamNames.computeIfAbsent(sn, k -> new java.util.concurrent.ConcurrentHashMap<String, Long>())
+                .put(name, System.currentTimeMillis() + ttl);
+    }
+
+    /** 单独放行某个参数名（参数其实支持、之前误判时用） */
+    public void clearBadParam(String sn, String name) {
+        if (sn == null || name == null) {
+            return;
+        }
+        java.util.Map<String, Long> m = badParamNames.get(sn);
+        if (m != null) {
+            m.remove(name);
         }
     }
 
-    /** 过滤设备不认的参数名 */
+    /** 清空设备的全部不认参数记录（重新探测前调用，给所有参数一次重试机会） */
+    public void clearBadParams(String sn) {
+        if (sn != null) {
+            badParamNames.remove(sn);
+        }
+    }
+
+    /** 过滤设备不认的参数名（过期的自动剔除放行） */
     public java.util.Set<String> badParamsOf(String sn) {
-        return badParamNames.getOrDefault(sn, java.util.Set.of());
+        if (sn == null) {
+            return java.util.Set.of();
+        }
+        java.util.Map<String, Long> m = badParamNames.get(sn);
+        if (m == null || m.isEmpty()) {
+            return java.util.Set.of();
+        }
+        long now = System.currentTimeMillis();
+        m.entrySet().removeIf(e -> e.getValue() == null || e.getValue() <= now);
+        return m.isEmpty() ? java.util.Set.of() : java.util.Set.copyOf(m.keySet());
+    }
+
+    /**
+     * 业务域是否还是"空壳"：业务根下有叶子但没有任何真实观测过（ts&gt;0）的值。
+     * true = 只有结构没值，不能算采集完整。
+     */
+    public boolean hasBizShell(Map<String, CpeParam> stored) {
+        if (stored == null || stored.isEmpty()) {
+            return true;
+        }
+        DeviceData data = new DeviceData();
+        data.loadAll(stored);
+        String root = BusinessPaths.detectRoot(data, props.getDefaultRootNode());
+        int totalBiz = 0;
+        int valuedBiz = 0;
+        for (String br : BusinessPaths.dataBusinessRoots(root)) {
+            for (String p : data.leaves(br)) {
+                if (BusinessPaths.isNoiseSubtree(p)) {
+                    continue;
+                }
+                totalBiz++;
+                CpeParam v = stored.get(p);
+                if (v == null || v.value() == null || v.ts() == 0) {
+                    continue;
+                }
+                valuedBiz++;
+            }
+        }
+        return totalBiz == 0 || valuedBiz == 0;
     }
 
     /** 参数树缺私有节点时自动排全树探测 */
@@ -323,14 +477,36 @@ public class ModelProfileService {
 
     /** 适配入库：把设备参数树存为模板 */
     public long saveTemplate(String sn, Map<String, Object> declared, Map<String, Object> detected) {
+        return saveTemplate(sn, declared, detected, null);
+    }
+
+    /**
+     * 适配入库（带会话参数合并）：设备参数树 + 活跃会话数据一起入库，
+     * 避免刚探测完的参数还在会话内存里、落库丢一半。
+     */
+    public long saveTemplate(String sn, Map<String, Object> declared, Map<String, Object> detected,
+                             Map<String, CpeParam> sessionParams) {
         Map<String, Object> device = store.findDevice(sn);
-        String isp = IspVariant.canonical(str(declared.get("isp")));
+        // 申报 isp 优先，其次台账；都识别不出归 COMMON，避免 NULL isp 的模板永远匹配不上
+        String rawIsp = declared == null ? null : str(declared.get("isp"));
+        if (rawIsp == null || rawIsp.isBlank()) {
+            rawIsp = str(device.get("isp"));
+        }
+        String isp = IspVariant.canonical(rawIsp);
+        if (isp == null || isp.isBlank()) {
+            isp = IspVariant.COMMON.code();
+        }
         String brand = normalizeBrand(str(device.get("manufacturer")));
         String model = str(device.get("product_class"));
         String version = str(device.get("software_version"));
+        String modelKey = CpeStore.buildModelKey(model, version);
 
-        Map<String, CpeParam> params = store.loadParams(sn);
+        Map<String, CpeParam> params = new LinkedHashMap<>(store.loadParams(sn));
+        if (sessionParams != null && !sessionParams.isEmpty()) {
+            params.putAll(sessionParams);
+        }
         Map<String, Object> capability = new LinkedHashMap<>();
+        capability.put("modelKey", modelKey);
         capability.put("declared", declared);
         capability.put("detected", detected);
         capability.put("savedAt", System.currentTimeMillis());
@@ -341,12 +517,21 @@ public class ModelProfileService {
             capabilityJson = "{}";
         }
 
+        String rootNode = str(device.get("root_node"));
+        if (rootNode == null || rootNode.isBlank()) {
+            DeviceData dd = new DeviceData();
+            dd.loadAll(params);
+            rootNode = BusinessPaths.detectRoot(dd, props.getDefaultRootNode());
+        }
         long id = store.saveModel(brand, model, version, isp, null,
-                str(device.get("root_node")), capabilityJson, sn, params);
+                rootNode, capabilityJson, sn, params);
+        // 适配状态与参数树都落在 SQLite 机型库，MySQL 台账只留 model_id 指针与设备事实字段
         store.updateDeviceColumns(sn, Map.of(
-                "model_id", id, "adapted", 1, "adapted_from", sn, "isp", isp));
+                "model_id", id, "isp", isp, "root_node", rootNode));
+        // 入库即命中机型库，排队中的全树探测没有意义，自动撤销
+        store.cancelQueuedTasksByType(sn, "AdaptProbe", "机型已适配入库，自动取消排队探测");
         Logs.info(Logs.Module.CPE_PUSH, "机型适配入库", "sn", sn,
-                "品牌", brand, "型号", model, "版本", version, "运营商", isp,
+                "modelKey", modelKey, "品牌", brand, "型号", model, "版本", version, "运营商", isp,
                 "模板id", id, "参数数", params.size());
         return id;
     }
@@ -372,44 +557,54 @@ public class ModelProfileService {
 
     private Map<String, Object> statusOf(Map<String, Object> device, CpeStore store) {
         Map<String, Object> st = new LinkedHashMap<>();
-        int adapted = device.get("adapted") instanceof Number n ? n.intValue() : 0;
         st.put("productClass", device.get("product_class"));
         st.put("isp", device.get("isp"));
         st.put("ispText", IspText.of(str(device.get("isp"))));
-        st.put("adapted", adapted == 1);
-        Map<String, Object> model = null;
-        Long modelId = device.get("model_id") instanceof Number n ? n.longValue() : null;
-        if (modelId != null) {
-            try {
-                model = store.findModel(modelId);
-            } catch (Exception ignore) {
-                model = null;
-            }
-        }
-        if (model == null && adapted == 1) {
-            String isp = str(device.get("isp"));
-            String brand = normalizeBrand(str(device.get("manufacturer")));
-            for (String ispCode : IspVariant.candidateCodes(isp)) {
-                model = store.findModelExact(brand,
-                        str(device.get("product_class")),
-                        str(device.get("software_version")), ispCode);
-                if (model != null) {
-                    break;
-                }
-            }
-        }
+        // 适配状态与参数树全部落在 SQLite 机型库：能匹配到机型模板即已适配（与 attachModel 同口径），
+        // MySQL 台账不保存适配状态，删库/重建 SQLite 后展示自动回落为未适配
+        Map<String, Object> model = matchModel(
+                normalizeBrand(str(device.get("manufacturer"))),
+                str(device.get("product_class")),
+                str(device.get("software_version")),
+                str(device.get("isp")));
+        st.put("adapted", model != null);
         if (model != null) {
             st.put("adaptedFrom", model.get("source_sn"));
             st.put("templateLibId", model.get("id"));
             st.put("configPath", model.get("root_node"));
             st.put("capabilityText", capabilityText(model.get("capability_json")));
         } else {
-            st.put("adaptedFrom", device.get("adapted_from"));
+            st.put("adaptedFrom", null);
             st.put("templateLibId", null);
             st.put("configPath", device.get("root_node"));
             st.put("capabilityText", null);
         }
         return st;
+    }
+
+    /** 机型库匹配（与 attachModel 同口径）：精确（品牌+型号+版本+运营商）→ 宽松（不比版本）→ 不限运营商兜底 */
+    private Map<String, Object> matchModel(String brand, String model, String version, String isp) {
+        try {
+            if (isp != null && !isp.isBlank()) {
+                for (String ispCode : IspVariant.candidateCodes(isp)) {
+                    Map<String, Object> row = store.findModelExact(brand, model, version, ispCode);
+                    if (row != null) {
+                        return row;
+                    }
+                }
+                for (String ispCode : IspVariant.candidateCodes(isp)) {
+                    Map<String, Object> row = store.findModelLoose(brand, model, ispCode);
+                    if (row != null) {
+                        return row;
+                    }
+                }
+            }
+            return store.findModelAnyIsp(brand, model, version);
+        } catch (Exception e) {
+            Logs.warn(Logs.Module.CPE_PUSH, "机型库匹配异常，按未适配展示",
+                    "productClass", model, "原因", e.toString());
+            return null;
+        }
     }
 
     /** 申报能力 → 展示文案 */

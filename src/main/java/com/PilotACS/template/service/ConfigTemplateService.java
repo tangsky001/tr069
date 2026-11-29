@@ -1,5 +1,7 @@
 package com.PilotACS.template.service;
 
+import com.PilotACS.biz.entity.BizTemplateItem;
+import com.PilotACS.biz.mapper.BizTemplateItemMapper;
 import com.PilotACS.common.exception.BusinessException;
 import com.PilotACS.common.log.Logs;
 import com.PilotACS.template.entity.ConfigTemplate;
@@ -13,17 +15,27 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /** 配置意图模板：只描述「要开通成什么样」，不下发任何数据。 */
 @Service
 @RequiredArgsConstructor
 public class ConfigTemplateService {
 
+    /** 敏感字段的展示掩码 */
+    public static final String MASK = "******";
+    /** 视图/保存时需要掩码处理的敏感字段 key */
+    private static final Set<String> SECRET_FIELD_KEYS =
+            Set.of("password", "wpa_key", "super_password", "telnet_password", "sip_user_info");
+
     private final ConfigTemplateMapper mapper;
+    private final BizTemplateItemMapper bizTemplateItemMapper;
     private final ObjectMapper objectMapper;
 
     /** 模板类型与意图字段定义 */
@@ -82,6 +94,30 @@ public class ConfigTemplateService {
         return template == null ? null : toView(template);
     }
 
+    /** 批量取模板视图（去重、忽略 null），业务模板成员展示用，避免逐个查询 */
+    public Map<Long, Map<String, Object>> findViewsBatch(Collection<Long> ids) {
+        Map<Long, Map<String, Object>> out = new LinkedHashMap<>();
+        if (ids == null || ids.isEmpty()) {
+            return out;
+        }
+        Set<Long> unique = new LinkedHashSet<>();
+        for (Long id : ids) {
+            if (id != null) {
+                unique.add(id);
+            }
+        }
+        if (unique.isEmpty()) {
+            return out;
+        }
+        for (ConfigTemplate tpl : mapper.selectBatchIds(unique)) {
+            if (tpl == null || tpl.getId() == null) {
+                continue;
+            }
+            out.put(tpl.getId(), toView(tpl));
+        }
+        return out;
+    }
+
     /** 保存模板 */
     public Map<String, Object> save(ConfigTemplateSaveRequest request) {
         if (request == null) {
@@ -94,6 +130,11 @@ public class ConfigTemplateService {
         }
         if (category.isEmpty()) {
             throw new BusinessException("模板类型不能为空");
+        }
+        boolean validCategory = TemplateFieldDefs.CATEGORIES.stream()
+                .anyMatch(c -> category.equals(c.get("code")));
+        if (!validCategory) {
+            throw new BusinessException(400, "不支持的模板类型: " + category);
         }
 
         ConfigTemplate template = request.getId() == null ? new ConfigTemplate() : mapper.selectById(request.getId());
@@ -109,13 +150,31 @@ public class ConfigTemplateService {
             throw new BusinessException("同类型下已存在同名模板: " + name);
         }
 
+        // 敏感字段：提交值为掩码时回填库中旧值（或清空），避免把「******」当真实口令保存
+        Map<String, Object> oldFields = request.getId() == null ? Map.of() : readFields(template.getFields());
+        Map<String, Object> fields = request.getFields() == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(request.getFields());
+        for (String secretKey : SECRET_FIELD_KEYS) {
+            Object submitted = fields.get(secretKey);
+            if (submitted == null || !MASK.equals(String.valueOf(submitted).trim())) {
+                continue;
+            }
+            Object oldVal = oldFields.get(secretKey);
+            if (oldVal != null && !String.valueOf(oldVal).isBlank()) {
+                fields.put(secretKey, oldVal);
+            } else {
+                fields.remove(secretKey);
+            }
+        }
+        normalizeServiceList(fields);
+        validateFields(category, fields);
+
         template.setName(name);
         template.setCategory(category);
         template.setGroupName(request.getGroupName() == null ? "" : request.getGroupName().trim());
         template.setEnabled(request.getEnabled() == null || request.getEnabled());
         template.setRemark(request.getRemark() == null ? "" : request.getRemark().trim());
-        normalizeServiceList(request.getFields());
-        template.setFields(writeFields(request.getFields()));
+        template.setFields(writeFields(fields));
         template.setIncremental(request.getIncremental() != null && request.getIncremental());
 
         LocalDateTime now = LocalDateTime.now();
@@ -130,10 +189,15 @@ public class ConfigTemplateService {
         return toView(template);
     }
 
-    /** 删除模板 */
+    /** 删除模板（被业务模板引用时不允许删） */
     public void delete(Long id) {
         if (mapper.selectById(id) == null) {
             throw new BusinessException("模板不存在: " + id);
+        }
+        Long refs = bizTemplateItemMapper.selectCount(new LambdaQueryWrapper<BizTemplateItem>()
+                .eq(BizTemplateItem::getTemplateKey, String.valueOf(id)));
+        if (refs != null && refs > 0) {
+            throw new BusinessException(400, "该配置模板正被 " + refs + " 条业务模板引用，请先解除引用后再删除");
         }
         mapper.deleteById(id);
     }
@@ -167,6 +231,7 @@ public class ConfigTemplateService {
         view.put("remark", template.getRemark());
         Map<String, Object> fields = readFields(template.getFields());
         normalizeServiceList(fields);
+        maskSecretFields(fields);
         view.put("fields", fields);
         view.put("intentSummary", intentSummaryOf(template.getCategory(), fields));
         view.put("categoryLevel", TemplateFieldDefs.categoryLevelOf(template.getCategory()));
@@ -202,6 +267,89 @@ public class ConfigTemplateService {
             }
         }
         return parts.isEmpty() ? "-" : String.join("　", parts);
+    }
+
+    /** 保存前按字段定义校验：数字范围、枚举取值、WiFi 口令长度（含 % 的变量值跳过校验） */
+    private static void validateFields(String category, Map<String, Object> fields) {
+        if (fields == null || fields.isEmpty()) {
+            return;
+        }
+        Map<String, Map<String, Object>> defsByKey = new LinkedHashMap<>();
+        for (Map<String, Object> def : TemplateFieldDefs.FIELD_DEFS) {
+            if (category.equals(String.valueOf(def.get("category")))) {
+                defsByKey.put(String.valueOf(def.get("key")), def);
+            }
+        }
+        for (Map.Entry<String, Object> entry : fields.entrySet()) {
+            Map<String, Object> def = defsByKey.get(entry.getKey());
+            if (def == null || entry.getValue() == null) {
+                continue;
+            }
+            String text = String.valueOf(entry.getValue()).trim();
+            if (text.isEmpty() || text.contains("%")) {
+                continue;
+            }
+            String label = String.valueOf(def.get("label"));
+            String type = String.valueOf(def.get("type"));
+            if ("number".equals(type)) {
+                double num;
+                try {
+                    num = Double.parseDouble(text);
+                } catch (NumberFormatException ex) {
+                    throw new BusinessException(400, label + " 必须为数字");
+                }
+                Object v = def.get("min");
+                if (v instanceof Number min && num < min.doubleValue()) {
+                    throw new BusinessException(400, label + " 不能小于 " + min);
+                }
+                v = def.get("max");
+                if (v instanceof Number max && num > max.doubleValue()) {
+                    throw new BusinessException(400, label + " 不能大于 " + max);
+                }
+            }
+            if ("enum".equals(type) && !"service_list".equals(entry.getKey())) {
+                Object optionsObj = def.get("options");
+                if (optionsObj instanceof List<?> opts && !opts.isEmpty()) {
+                    String matched = null;
+                    for (Object opt : opts) {
+                        if (opt instanceof Map<?, ?> m
+                                && m.get("value") != null
+                                && String.valueOf(m.get("value")).equalsIgnoreCase(text)) {
+                            matched = String.valueOf(m.get("value"));
+                            break;
+                        }
+                    }
+                    if (matched == null) {
+                        throw new BusinessException(400, label + " 取值非法: " + text);
+                    }
+                    entry.setValue(matched);
+                }
+            }
+        }
+        if (category.startsWith("WIFI_")) {
+            Object encObj = fields.get("encryption");
+            String enc = encObj == null ? "11i" : String.valueOf(encObj).trim();
+            Object keyObj = fields.get("wpa_key");
+            String key = keyObj == null ? "" : String.valueOf(keyObj);
+            if (!(("Basic".equalsIgnoreCase(enc) || key.isEmpty() || key.contains("%"))
+                    || (key.length() >= 8 && key.length() <= 63))) {
+                throw new BusinessException(400, "WPA 预共享密钥长度须为 8-63 位");
+            }
+        }
+    }
+
+    /** 视图展示时把敏感字段替换为掩码 */
+    private static void maskSecretFields(Map<String, Object> fields) {
+        if (fields == null || fields.isEmpty()) {
+            return;
+        }
+        for (String key : SECRET_FIELD_KEYS) {
+            Object v = fields.get(key);
+            if (v == null || String.valueOf(v).isBlank()) {
+                continue;
+            }
+            fields.put(key, MASK);
+        }
     }
 
     /** 字段取值转展示文本 */

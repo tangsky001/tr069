@@ -34,7 +34,7 @@ public class CpeDatabaseConfig {
         File file = resolveDatabaseFile(props);
         SQLiteConfig config = new SQLiteConfig();
         config.setJournalMode(SQLiteConfig.JournalMode.WAL);
-        config.setBusyTimeout(5000);
+        config.setBusyTimeout(10000);
         SQLiteDataSource ds = new SQLiteDataSource(config);
         ds.setUrl("jdbc:sqlite:" + file.getAbsolutePath());
 

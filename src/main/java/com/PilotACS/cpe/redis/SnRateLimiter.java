@@ -36,7 +36,6 @@ public class SnRateLimiter {
             end
             tokens = math.min(capacity, tokens + (now - ts) * refillPerSec)
             if tokens < 1 then
-              redis.call('HSET', key, 'ts', now)
               return 0
             end
             redis.call('HSET', key, 'tokens', tokens - 1, 'ts', now)

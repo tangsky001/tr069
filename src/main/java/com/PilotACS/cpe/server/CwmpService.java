@@ -70,6 +70,11 @@ public class CwmpService {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final long OFFLINE_AFTER_MS = 15 * 60 * 1000L;
     private static final Pattern TASK_KEY = Pattern.compile("task-(\\d+)");
+    /** 合法 SN 形态：字母数字与 _.:-，1~64 位（限流主体/Redis key/台账主键都用它） */
+    private static final Pattern SAFE_SN = Pattern.compile("[A-Za-z0-9_.:-]{1,64}");
+    /** 只读 RPC（收到异常空 POST 时可原样重发一次） */
+    private static final java.util.Set<RpcRequest.Kind> READ_ONLY_KINDS = java.util.Set.of(
+            RpcRequest.Kind.GPN, RpcRequest.Kind.GPV, RpcRequest.Kind.GET_RPC_METHODS);
     /** RPC 预算耗尽/会话中断后快速反踢续跑（旧值 30s，加上 5min 兜底就是"排队 10 分钟"） */
     private static final long RESUME_KICK_DELAY_MS = 2_000L;
     /** 排队任务超过该时长未派发成功 → 兜底重派发 */
@@ -117,7 +122,9 @@ public class CwmpService {
         }
         if (msg.getName() == null) {
             CwmpSession fallback = registry.byRemoteAddr(remoteAddr);
-            if (fallback != null && fallback.getState() == CwmpSession.STATE_INFORMED) {
+            // 设备中途丢 Cookie 的空 POST 也要接回（RPC_RUNNING 态同样算活跃会话），
+            // 回 204 会把还在执行任务的会话提前收尾，设备只能重发 Inform 重建会话
+            if (fallback != null && fallback.getState() != CwmpSession.STATE_CREATED) {
                 Logs.info(Logs.Module.CPE_ONLINE, "设备不带 Cookie，按来源地址找回会话", "sn", fallback.getSn(),
                         "地址", remoteAddr);
                 return lockedKnown(fallback, msg, remoteAddr);
@@ -135,16 +142,21 @@ public class CwmpService {
             return new Reply(400, SoapBuilder.acsFault(8000, "No session, Inform required",
                     msg.getCwmpNamespace()), null);
         }
-        if (msg.getSerialNumber() == null || msg.getSerialNumber().isBlank()) {
+        if (!validSn(msg.getSerialNumber())) {
             return new Reply(400, SoapBuilder.acsFault(8000, "Invalid device id", msg.getCwmpNamespace()), null);
         }
         return locked(msg.getSerialNumber(), () -> handleNewInform(msg.getSerialNumber(), msg, remoteAddr));
     }
 
+    /** SN 形态校验（限流主体、Redis key、任务表主键都基于 SN） */
+    private static boolean validSn(String sn) {
+        return sn != null && SAFE_SN.matcher(sn).matches();
+    }
+
     /** 限流主体：有 SN 按 SN，否则按来源 IP */
     private String limitId(SoapMessage msg, String remoteAddr) {
         String sn = msg.getSerialNumber();
-        return (sn != null && !sn.isBlank()) ? sn : ("ip:" + remoteAddr);
+        return validSn(sn) ? sn : ("ip:" + remoteAddr);
     }
 
     /** 设备声明的会话超时落到会话 */
@@ -190,7 +202,8 @@ public class CwmpService {
                         return null;
                     }
                     s.setState(CwmpSession.STATE_RPC_RUNNING);
-                    return reply(s, 200, SoapBuilder.request(next, s.getCwmpNamespace()));
+                    String xml = tryBuildRpcXml(s, next);
+                    return xml == null ? null : reply(s, 200, xml);
                 });
                 if (r != null) {
                     return r;
@@ -224,6 +237,54 @@ public class CwmpService {
         }
     }
 
+    /** 构建 RPC 报文；构建失败时任务判失败并清理在飞状态，避免异常外扩成 500 卡死会话 */
+    private String tryBuildRpcXml(CwmpSession s, RpcRequest req) {
+        try {
+            return SoapBuilder.request(req, s.getCwmpNamespace());
+        } catch (Exception e) {
+            TaskRun cur = s.getCurrent();
+            s.setPending(null);
+            s.setPendingDispatchAt(0);
+            if (cur != null) {
+                try {
+                    if (cur.getTaskId() > 0) {
+                        store.updateTask(cur.getTaskId(), "fail", "0",
+                                "RPC 报文构建失败: " + e.getMessage(), null);
+                    }
+                } finally {
+                    if (cur.getTaskId() > 0) {
+                        lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                        taskWaitRegistry.signalDone(cur.getTaskId());
+                    }
+                    cur.markCompleted();
+                    s.setCurrent(null);
+                }
+                Logs.error(Logs.Module.CPE_PUSH, "RPC 报文构建失败，任务判失败", e,
+                        "sn", s.getSn(), "任务", cur.getTaskId());
+            }
+            return null;
+        }
+    }
+
+    /** 该报文名是否是在飞 RPC 期待的响应 */
+    private static boolean matchesExpectedResponse(RpcRequest.Kind kind, String msgName) {
+        if (msgName == null || msgName.isBlank()) {
+            return false;
+        }
+        return switch (kind) {
+            case GPN -> "GetParameterNamesResponse".equals(msgName);
+            case GPV -> "GetParameterValuesResponse".equals(msgName);
+            case SPV -> "SetParameterValuesResponse".equals(msgName);
+            case ADD_OBJECT -> "AddObjectResponse".equals(msgName);
+            case DELETE_OBJECT -> "DeleteObjectResponse".equals(msgName);
+            case REBOOT -> "RebootResponse".equals(msgName);
+            case FACTORY_RESET -> "FactoryResetResponse".equals(msgName);
+            case DOWNLOAD -> "DownloadResponse".equals(msgName);
+            case GET_RPC_METHODS -> "GetRPCMethodsResponse".equals(msgName);
+            case CUSTOM -> msgName.endsWith("Response");
+        };
+    }
+
     /** 既有会话处理 */
     private Reply handleKnown(CwmpSession s, SoapMessage msg, String remoteAddr) {
         if (!registry.isCurrent(s)) {
@@ -232,8 +293,10 @@ public class CwmpService {
                 return new Reply(200, tcResponse(msg,
                         msg.getId() == null || msg.getId().isBlank() ? "acs-tc" : msg.getId(), s), null);
             }
-            if ("Inform".equals(msg.getName()) && msg.getSerialNumber() != null
-                    && !msg.getSerialNumber().isBlank()) {
+            if ("Inform".equals(msg.getName())) {
+                if (!validSn(msg.getSerialNumber())) {
+                    return new Reply(400, SoapBuilder.acsFault(8000, "Invalid device id", s.getCwmpNamespace()), null);
+                }
                 return newInformNestedSafe(s.getSn(), msg.getSerialNumber(), msg, remoteAddr);
             }
             if (msg.getName() == null) {
@@ -243,8 +306,10 @@ public class CwmpService {
             return new Reply(400, SoapBuilder.acsFault(8000, "Session no longer valid",
                     msg.getCwmpNamespace()), null);
         }
-        if ("Inform".equals(msg.getName()) && msg.getSerialNumber() != null
-                && !msg.getSerialNumber().isBlank()) {
+        if ("Inform".equals(msg.getName())) {
+            if (!validSn(msg.getSerialNumber())) {
+                return new Reply(400, SoapBuilder.acsFault(8000, "Invalid device id", s.getCwmpNamespace()), null);
+            }
             // TR-069：设备重发 Inform 是拿不到 InformResponse 后的重传（RetryCount>0）；
             // 只要会话尚无 RPC 在飞且非 BOOTSTRAP/BOOT 触发，复答 InformResponse 续用会话，
             // 避免顶替现役会话导致"会话频繁重建 + 在飞任务被误杀"
@@ -373,6 +438,8 @@ public class CwmpService {
         s.setConnectionRequestUrl(s.getData().value(root + "ManagementServer.ConnectionRequestURL"));
         s.setSoftwareVersion(s.getData().value(root + "DeviceInfo.SoftwareVersion"));
         s.setHardwareVersion(s.getData().value(root + "DeviceInfo.HardwareVersion"));
+        // 设备已上线，取消尚未触发的延迟反踢（避免上线后又被 CR 空踢一次）
+        delayedResumeKicks.remove(s.getSn());
 
         long now = System.currentTimeMillis();
         Long boot = null;
@@ -471,7 +538,11 @@ public class CwmpService {
                 return PIGGYBACK_WAIT;
             }
             s.setState(CwmpSession.STATE_RPC_RUNNING);
-            return reply(s, 200, SoapBuilder.request(next, s.getCwmpNamespace()));
+            String xml = tryBuildRpcXml(s, next);
+            if (xml == null) {
+                return PIGGYBACK_WAIT;
+            }
+            return reply(s, 200, xml);
         }
         if (isTransferComplete(msg)) {
             handleTransferComplete(s, msg);
@@ -493,7 +564,29 @@ public class CwmpService {
             return reply(s, 200, tcResponse(msg,
                     msg.getId() == null || msg.getId().isBlank() ? sessionRpcId(s) : msg.getId(), s));
         }
-        applyResponse(s, msg);
+        if (msg.isEmptyPost()) {
+            // RPC 在飞时收到空 POST（设备重传窗口/链路抖动）：只读 RPC 原样重发一次，
+            // 其余情况收口会话——空 POST 不能当响应处理，否则会把任务误推进
+            RpcRequest inFlight = s.getPending();
+            if (inFlight != null) {
+                if (READ_ONLY_KINDS.contains(inFlight.getKind()) && s.getEmptyPostRetries() < 1) {
+                    s.setEmptyPostRetries(s.getEmptyPostRetries() + 1);
+                    Logs.info(Logs.Module.CPE_ONLINE, "RPC在飞收到空POST，重发只读请求",
+                            "sn", s.getSn(), "类型", inFlight.getKind());
+                    String xml = tryBuildRpcXml(s, inFlight);
+                    if (xml != null) {
+                        return reply(s, 200, xml);
+                    }
+                    endSession(s, "只读RPC重发构建失败");
+                    return Reply.empty(204);
+                }
+                endSession(s, "RPC执行中收到异常空POST");
+                return Reply.empty(204);
+            }
+        } else {
+            s.setEmptyPostRetries(0);
+            applyResponse(s, msg);
+        }
         if (s.isEnded()) {
             return Reply.empty(204);
         }
@@ -506,22 +599,35 @@ public class CwmpService {
             // 不立即收尾：同一会话内等下一步任务入队，避免每步 RPC 重建会话（8 分钟/台的主因）
             return PIGGYBACK_WAIT;
         }
-        return reply(s, 200, SoapBuilder.request(next, s.getCwmpNamespace()));
+        String xml = tryBuildRpcXml(s, next);
+        if (xml == null) {
+            return PIGGYBACK_WAIT;
+        }
+        return reply(s, 200, xml);
     }
 
     /** 应用 CPE 对在飞 RPC 的响应或 Fault */
     private void applyResponse(CwmpSession s, SoapMessage msg) {
         RpcRequest req = s.getPending();
         TaskRun cur = s.getCurrent();
-        s.setPending(null);
-        s.setPendingDispatchAt(0);
         if (req == null || cur == null) {
             return;
         }
         if (msg.isFault()) {
+            s.setPending(null);
+            s.setPendingDispatchAt(0);
             onTaskFault(s, cur, msg, req);
             return;
         }
+        // 与在飞 RPC 不匹配的报文（如设备补发的上一轮响应）：忽略且不清在飞状态，
+        // 继续等正确响应——否则一个错位报文就会把任务误推进/误收口
+        if (!matchesExpectedResponse(req.getKind(), msg.getName())) {
+            Logs.warn(Logs.Module.CPE_ONLINE, "收到与当前在飞 RPC 不匹配的 CPE 报文，忽略不推进任务",
+                    "sn", s.getSn(), "在飞类型", req.getKind(), "收到报文", msg.getName());
+            return;
+        }
+        s.setPending(null);
+        s.setPendingDispatchAt(0);
         String root = BusinessPaths.detectRoot(s.getData(), props.getDefaultRootNode());
         switch (req.getKind()) {
             case GPN -> {
@@ -627,15 +733,30 @@ public class CwmpService {
                             "待重启", msg.getStatus() == 1);
                 }
                 if (Boolean.TRUE.equals(cur.getParams().get(InitProvisionService.PARAM_FLAG))) {
-                    store.markInitProvisioned(s.getSn());
+                    Object sigObj = cur.getParams().get(InitProvisionService.PARAM_SIG);
+                    String sig = sigObj == null ? initProvisionService.configSignature() : String.valueOf(sigObj);
+                    store.markInitProvisioned(s.getSn(), sig);
                     Logs.info(Logs.Module.CPE_PUSH, "首次初始化参数下发成功，已落库", "sn", s.getSn(),
                             "任务", cur.getTaskId());
                 }
             }
             case ADD_OBJECT -> {
-                completeTask(s, cur, Map.of("instanceNumber", msg.getInstanceNumber(), "status", msg.getStatus()));
-                s.getData().put(new CpeParam(pathOf(req.getPath(), msg.getInstanceNumber()), null, null, true,
-                        true, System.currentTimeMillis()));
+                long inst = msg.getInstanceNumber();
+                if (inst <= 0) {
+                    // 实例号无效：任务判失败，不能拿 0 号实例污染参数树
+                    store.updateTask(cur.getTaskId(), "fail", "0",
+                            "AddObject 响应缺少有效 InstanceNumber(" + inst + ")", null);
+                    lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                    taskWaitRegistry.signalDone(cur.getTaskId());
+                    cur.markCompleted();
+                    s.setCurrent(null);
+                    Logs.warn(Logs.Module.CPE_PUSH, "AddObject 返回无效实例号", "sn", s.getSn(),
+                            "任务", cur.getTaskId(), "实例号", inst);
+                } else {
+                    completeTask(s, cur, Map.of("instanceNumber", inst, "status", msg.getStatus()));
+                    s.getData().put(new CpeParam(pathOf(req.getPath(), inst), null, null, true,
+                            true, System.currentTimeMillis()));
+                }
             }
             case DELETE_OBJECT -> {
                 List<String> removed = s.getData().removeSubtree(req.getPath());
@@ -646,14 +767,37 @@ public class CwmpService {
             case REBOOT -> {
                 completeTask(s, cur, Map.of("reboot", true));
                 Logs.info(Logs.Module.CPE_PUSH, "设备重启指令已受理", "sn", s.getSn(), "任务", cur.getTaskId());
+                // 设备即将重启，会话必然夭折：主动收口，任务已成功无需走中断判失败
+                endSession(s, "设备重启指令已受理，结束会话等待重启");
             }
-            case FACTORY_RESET -> completeTask(s, cur, Map.of("factoryReset", true));
-            case DOWNLOAD -> completeTask(s, cur, Map.of(
-                    "download", true,
-                    "url", String.valueOf(req.getUrl()),
-                    "status", msg.getStatus(),
-                    "startTime", String.valueOf(msg.getStartTime()),
-                    "completeTime", String.valueOf(msg.getCompleteTime())));
+            case FACTORY_RESET -> {
+                completeTask(s, cur, Map.of("factoryReset", true));
+                Logs.info(Logs.Module.CPE_PUSH, "设备恢复出厂指令已受理", "sn", s.getSn(), "任务", cur.getTaskId());
+                endSession(s, "恢复出厂指令已受理，结束会话等待复位");
+            }
+            case DOWNLOAD -> {
+                Map<String, Object> dlInfo = new LinkedHashMap<>();
+                dlInfo.put("download", true);
+                dlInfo.put("url", String.valueOf(req.getUrl()));
+                dlInfo.put("status", msg.getStatus());
+                dlInfo.put("startTime", String.valueOf(msg.getStartTime()));
+                dlInfo.put("completeTime", String.valueOf(msg.getCompleteTime()));
+                if (msg.getStatus() == 0) {
+                    dlInfo.put("phase", "completed");
+                    completeTask(s, cur, dlInfo);
+                } else {
+                    // Status=1：设备受理了下载但传输未完——任务转 running 等 TransferComplete 结算，
+                    // 之前直接按 success 收口，TC 回执到达时无在跑任务可归因，真实结果丢失
+                    dlInfo.put("phase", "downloading");
+                    store.updateTask(cur.getTaskId(), "running", null,
+                            "设备已受理下载，等待 TransferComplete 回执", toJson(dlInfo));
+                    cur.markCompleted();
+                    s.setCurrent(null);
+                    lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                    Logs.info(Logs.Module.CPE_PUSH, "下载任务已受理(Status=1)，等待 TransferComplete",
+                            "sn", s.getSn(), "任务", cur.getTaskId());
+                }
+            }
             case GET_RPC_METHODS -> completeTask(s, cur, Map.of("methods", msg.getMethods()));
             case CUSTOM -> completeTask(s, cur, Map.of());
         }
@@ -689,12 +833,15 @@ public class CwmpService {
             result.put("readback", "skipped(" + msg.getFaultCode() + ")");
             store.updateTask(cur.getTaskId(), "success", null, null, toJson(result));
             lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+            taskWaitRegistry.signalDone(cur.getTaskId());
             cur.markCompleted();
             s.setCurrent(null);
             return;
         }
         if ("collect".equals(purpose) && req != null && req.getKind() == RpcRequest.Kind.GPV
-                && (msg.getFaultCode() == 9005 || msg.getFaultCode() == 9003 || msg.getFaultCode() == 9002
+                && (msg.getFaultCode() == 9001 || msg.getFaultCode() == 9002 || msg.getFaultCode() == 9003
+                    || msg.getFaultCode() == 9004 || msg.getFaultCode() == 9005 || msg.getFaultCode() == 9006
+                    || msg.getFaultCode() == 9007
                     || (msg.getFaultString() != null
                         && msg.getFaultString().toLowerCase().contains("internal error")))) {
             List<String> names = req.getNames();
@@ -710,14 +857,27 @@ public class CwmpService {
                 return;
             }
             if (names != null) {
-                modelProfileService.rememberBadParam(s.getSn(), names.get(0));
+                // 按故障码区分拉黑时长：9001/9002/9004 等资源类故障是瞬时的，短 TTL 放行重试；
+                // 其余（真不认）一天后放行
+                int fc = msg.getFaultCode();
+                if (fc == 9001 || fc == 9002 || fc == 9003 || fc == 9005 || fc == 9006 || fc == 9007) {
+                    modelProfileService.rememberBadParam(s.getSn(), names.get(0), fc);
+                }
                 Logs.debug(Logs.Module.CPE_PUSH, "跳过设备不认的参数", "sn", s.getSn(), "任务", cur.getTaskId(),
                         "参数", names, "错误码", msg.getFaultCode());
                 return;
             }
         }
         if (Boolean.TRUE.equals(cur.getParams().get(InitProvisionService.PARAM_FLAG))) {
-            initProvisionService.retryLater(s.getSn());
+            // 9003/9005/9007/9008 属参数不被设备接受：降级只补下发 CR 账密，保住反向唤醒；
+            // 其余故障（网络/会话类）走普通重试
+            boolean alreadyFallback = Boolean.TRUE.equals(cur.getParams().get("initFallback"));
+            int fc = msg.getFaultCode();
+            if (!alreadyFallback && (fc == 9003 || fc == 9005 || fc == 9007 || fc == 9008)) {
+                initProvisionService.scheduleCrOnlyFallback(s);
+            } else {
+                initProvisionService.retryLater(s.getSn());
+            }
         }
         // DeleteObject 9005：实例在设备上已不存在（参数树过期/上轮已删），
         // 按成功收口——否则一次清理失败整包报废，还白白多走一轮 CR 唤醒
@@ -772,10 +932,11 @@ public class CwmpService {
     }
 
     private void handleTransferComplete(CwmpSession s, SoapMessage msg) {
-        String key = msg.getCommandKey() == null ? "" : msg.getCommandKey();
+        String key = msg.getCommandKey() == null ? "" : msg.getCommandKey().trim();
         long taskId = 0;
         var m = TASK_KEY.matcher(key);
-        if (m.find()) {
+        // 全串精确匹配 task-N，避免 "xtask-12-foo" 之类误提取出 12
+        if (m.matches()) {
             try {
                 taskId = Long.parseLong(m.group(1));
             } catch (NumberFormatException e) {
@@ -784,12 +945,20 @@ public class CwmpService {
             }
         }
         if (taskId > 0) {
+            String sn = s == null ? "" : s.getSn();
             boolean ok = msg.getTcFaultCode() == 0;
-            store.updateTask(taskId, ok ? "success" : "fail",
+            // 限定 sn + Download + running 三重匹配结算，合并真实回执进任务结果
+            boolean updated = store.completeDownloadTask(sn, taskId, ok ? "success" : "fail",
                     ok ? null : String.valueOf(msg.getTcFaultCode()),
-                    ok ? null : msg.getTcFaultString(), null);
-            Logs.info(Logs.Module.CPE_PUSH, "TransferComplete", "sn", s == null ? "?" : s.getSn(), "任务", taskId,
-                    "错误码", msg.getTcFaultCode(), "完成时间", msg.getEndValue());
+                    ok ? null : msg.getTcFaultString(), buildTransferCompleteResult(taskId, msg, ok));
+            if (updated) {
+                taskWaitRegistry.signalDone(taskId);
+                Logs.info(Logs.Module.CPE_PUSH, "TransferComplete 结算完成", "sn", sn, "任务", taskId,
+                        "错误码", msg.getTcFaultCode(), "完成时间", msg.getEndValue());
+            } else {
+                Logs.warn(Logs.Module.CPE_PUSH, "TransferComplete 未匹配到该设备运行中的 Download 任务，忽略",
+                        "sn", sn, "任务", taskId, "错误码", msg.getTcFaultCode());
+            }
         } else if (!key.isBlank()) {
             Logs.debug(Logs.Module.CPE_PUSH, "TransferComplete 非本 ACS 任务，忽略归因",
                     "sn", s == null ? "?" : s.getSn(), "commandKey", key, "错误码", msg.getTcFaultCode());
@@ -800,8 +969,39 @@ public class CwmpService {
         }
     }
 
+    /** TC 结算结果：合并 DownloadResponse 阶段已写的结果，再补真实传输回执字段 */
+    @SuppressWarnings("unchecked")
+    private String buildTransferCompleteResult(long taskId, SoapMessage msg, boolean ok) {
+        Map<String, Object> merged = new LinkedHashMap<>();
+        try {
+            Map<String, Object> row = store.getTask(taskId);
+            if (row != null && row.get("result_content") instanceof String prev && !prev.isBlank()) {
+                merged.putAll(JSON.readValue(prev, Map.class));
+            }
+        } catch (Exception ignore) {
+            // 旧结果解析失败不阻断结算
+        }
+        merged.put("download", true);
+        merged.put("phase", ok ? "completed" : "failed");
+        merged.put("tcFaultCode", msg.getTcFaultCode());
+        if (msg.getTcFaultString() != null && !msg.getTcFaultString().isBlank()) {
+            merged.put("tcFaultString", msg.getTcFaultString());
+        }
+        if (msg.getStartValue() != null) {
+            merged.put("transferStartTime", msg.getStartValue());
+        }
+        if (msg.getEndValue() != null) {
+            merged.put("transferCompleteTime", msg.getEndValue());
+        }
+        return toJson(merged);
+    }
+
     /** 取下一条要发的 RPC */
     private RpcRequest nextRpc(CwmpSession s) {
+        // 有 RPC 在飞时不取下一条（等它的响应），否则会话内会叠发两个未应答的 RPC
+        if (s.getPending() != null) {
+            return null;
+        }
         while (true) {
             if (s.getCurrent() == null) {
                 if (s.getQueue().isEmpty()) {
@@ -890,7 +1090,8 @@ public class CwmpService {
                 continue;
             }
             try {
-                s.getQueue().add(planner.build(row, s.getData(), root, s.getModelParams()));
+                s.getQueue().add(planner.build(row, s.getData(), root, s.getModelParams(),
+                        modelProfileService.badParamsOf(s.getSn())));
                 inSession.add(id);
                 loaded++;
             } catch (Exception e) {
@@ -1135,6 +1336,19 @@ public class CwmpService {
         }
     }
 
+    /** 周期清理已终态的系统内部任务（防 cpe_task 无限膨胀） */
+    @Scheduled(fixedDelay = 300_000, initialDelay = 60_000)
+    public void cleanupOldSystemTasks() {
+        try {
+            int deleted = store.cleanupOldSystemTasks(600_000L);
+            if (deleted > 0) {
+                Logs.debug(Logs.Module.CPE, "已清理过期系统内部任务", "条数", deleted);
+            }
+        } catch (Exception e) {
+            Logs.warn(Logs.Module.CPE, "清理过期系统任务异常", "原因", e.getMessage());
+        }
+    }
+
     /**
      * 兜底重派发：排队超过 STALE_QUEUED_MS 仍无人派发的任务周期性重派发。
      * 堵住"离线任务只派发一次：CR 重试链放弃/无 CR 地址后任务永远 queued"的漏洞。
@@ -1212,6 +1426,20 @@ public class CwmpService {
 
     public CwmpSession findSessionBySn(String sn) {
         return registry.bySn(sn);
+    }
+
+    /** 从活跃会话队列里摘掉指定类型的排队任务（保存模板后清残留 AdaptProbe 用） */
+    public void evictQueuedTasks(String sn, String type) {
+        if (sn == null || type == null) {
+            return;
+        }
+        locked(sn, () -> {
+            CwmpSession s = registry.bySn(sn);
+            if (s != null && !s.isEnded()) {
+                s.getQueue().removeIf(r -> r.getTaskId() > 0 && type.equals(r.getType()));
+            }
+            return null;
+        });
     }
 
     /** REST 建任务入队用的 per-SN 锁 */

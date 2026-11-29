@@ -9,6 +9,9 @@ package com.PilotACS.common.ws;
 import com.PilotACS.common.constant.AuthConstant;
 import com.PilotACS.common.log.Logs;
 import com.PilotACS.common.security.JwtUtil;
+import com.PilotACS.common.security.LoginUser;
+import com.PilotACS.common.security.SessionRevocationService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.jsonwebtoken.Claims;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -29,6 +32,8 @@ public class DashboardWsAuthInterceptor implements HandshakeInterceptor {
 
     private final JwtUtil jwtUtil;
     private final StringRedisTemplate redisTemplate;
+    private final ObjectMapper objectMapper;
+    private final SessionRevocationService sessionRevocationService;
 
     @Override
     public boolean beforeHandshake(ServerHttpRequest request, ServerHttpResponse response,
@@ -46,11 +51,23 @@ public class DashboardWsAuthInterceptor implements HandshakeInterceptor {
         }
         try {
             Claims claims = jwtUtil.parse(token);
-            if (redisTemplate.opsForValue().get(AuthConstant.TOKEN_KEY_PREFIX + claims.getId()) == null) {
+            String json = redisTemplate.opsForValue().get(AuthConstant.TOKEN_KEY_PREFIX + claims.getId());
+            if (json == null) {
                 reject(response);
                 return false;
             }
-            attributes.put("username", claims.getSubject());
+            LoginUser user = objectMapper.readValue(json, LoginUser.class);
+            if (sessionRevocationService.isRevoked(user.getUserId(), claims.getId())) {
+                reject(response);
+                return false;
+            }
+            if (!(user.isSuperAdmin() || user.getPermissions() != null && user.getPermissions().contains("dashboard:view"))) {
+                response.setStatusCode(HttpStatus.FORBIDDEN);
+                return false;
+            }
+            attributes.put("username", user.getUsername());
+            attributes.put("userId", user.getUserId());
+            attributes.put("jti", claims.getId());
             return true;
         } catch (Exception e) {
             Logs.warn(Logs.Module.EXCEPTION, "WebSocket 握手鉴权失败", "原因", e.getMessage());

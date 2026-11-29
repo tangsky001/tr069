@@ -11,11 +11,14 @@ import com.PilotACS.group.GroupService;
 import com.PilotACS.group.config.GroupScopeContext;
 import com.PilotACS.common.security.LoginUser;
 import com.PilotACS.common.security.UserContext;
+import com.PilotACS.cpe.store.CpeStore;
 import com.PilotACS.service.SysOperLogService;
 import com.PilotACS.group.entity.GroupMember;
 import com.PilotACS.group.entity.ResGroup;
 import com.PilotACS.group.mapper.GroupMemberMapper;
 import com.PilotACS.group.mapper.ResGroupMapper;
+import com.PilotACS.olt.entity.OltDevice;
+import com.PilotACS.olt.mapper.OltDeviceMapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -24,6 +27,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** 设备/分组级 ACL 判定与维护。 */
@@ -41,16 +45,22 @@ public class DeviceAclService {
     private final ResAclMapper aclMapper;
     private final GroupMemberMapper groupMemberMapper;
     private final ResGroupMapper groupMapper;
+    private final OltDeviceMapper oltDeviceMapper;
+    private final CpeStore cpeStore;
     private final SysOperLogService operLogService;
 
-    /** 管理员（超管/运维管理员）不受 ACL 限制 */
+    /** 管理员（超管/运维管理员/持有 acl:manage 权限者）不受 ACL 限制 */
     public boolean isAdmin(LoginUser user) {
-        return user != null && (user.isSuperAdmin() || "OPS_ADMIN".equals(user.getRole()));
+        return user != null && (user.isSuperAdmin() || "OPS_ADMIN".equals(user.getRole())
+                || user.getPermissions() != null && user.getPermissions().contains("acl:manage"));
     }
 
     /** 单台设备 + 动作是否允许 */
     public boolean allowed(LoginUser user, Long oltId, String action) {
-        if (user == null || isAdmin(user) || !ACTIONS.contains(action)) {
+        if (user == null || !ACTIONS.contains(action)) {
+            return false;
+        }
+        if (isAdmin(user)) {
             return true;
         }
         return !denied(aclMapper.selectList(null), user, "OLT", String.valueOf(oltId), action);
@@ -58,7 +68,10 @@ public class DeviceAclService {
 
     /** 光猫（按 SN）+ 动作是否允许 */
     public boolean allowedOnu(LoginUser user, String sn, String action) {
-        if (user == null || isAdmin(user) || !ACTIONS.contains(action)) {
+        if (user == null || !ACTIONS.contains(action)) {
+            return false;
+        }
+        if (isAdmin(user)) {
             return true;
         }
         return GroupScopeContext.with(GroupScopeContext.ONU, () ->
@@ -79,23 +92,52 @@ public class DeviceAclService {
         if (all.isEmpty()) {
             return null;
         }
-        Set<String> hidden = new HashSet<>();
+        // 候选：出现在 ACL 里的设备 + 归属分组成员；ROOT 整体被拒时补入全部设备
+        Set<String> candidates = new HashSet<>();
         for (ResAcl acl : all) {
             if (SCOPE_DEVICE.equals(acl.getScopeType())) {
-                if (denied(all, user, memberType, acl.getScopeId(), "view")) {
-                    hidden.add(acl.getScopeId());
-                }
+                candidates.add(acl.getScopeId());
             }
         }
         for (GroupMember member : groupMemberMapper.selectList(new LambdaQueryWrapper<GroupMember>()
                 .eq(GroupMember::getMemberType, memberType))) {
             String ref = GroupService.MEMBER_TYPE_ONU.equals(memberType)
                     ? member.getMemberRef() : String.valueOf(member.getMemberId());
-            if (ref != null && denied(all, user, memberType, ref, "view")) {
+            if (ref != null && !ref.isBlank()) {
+                candidates.add(ref);
+            }
+        }
+        if (isGroupNodeDenied(all, user, ROOT_REF, "view") && GroupService.MEMBER_TYPE_ONU.equals(memberType)) {
+            for (Map<String, Object> d : cpeStore.allDevices()) {
+                Object sn = d.get("sn");
+                if (sn != null) {
+                    candidates.add(String.valueOf(sn));
+                }
+            }
+        }
+        Set<String> hidden = new HashSet<>();
+        for (String ref : candidates) {
+            if (denied(all, user, memberType, ref, "view")) {
                 hidden.add(ref);
             }
         }
         return hidden;
+    }
+
+    /** 某分组节点存在 ACL 规则且该用户未获得对应动作授权 */
+    private boolean isGroupNodeDenied(List<ResAcl> all, LoginUser user, String nodeRef, String action) {
+        boolean covered = false;
+        boolean granted = false;
+        Long uid = user.getUserId();
+        for (ResAcl acl : all) {
+            if (SCOPE_GROUP.equals(acl.getScopeType()) && nodeRef.equals(acl.getScopeId())) {
+                covered = true;
+                if (uid != null && uid.equals(acl.getPrincipalId()) && hasAction(acl.getPerms(), action)) {
+                    granted = true;
+                }
+            }
+        }
+        return covered && !granted;
     }
 
     /** 返回该用户看不到的设备 id 集合 */
@@ -107,22 +149,35 @@ public class DeviceAclService {
         if (all.isEmpty()) {
             return null;
         }
-        Set<Long> hidden = new HashSet<>();
+        // 候选：出现在 ACL 里的设备 + 归属分组成员；ROOT 整体被拒时补入全部设备
+        Set<String> candidates = new HashSet<>();
         for (ResAcl acl : all) {
             if (SCOPE_DEVICE.equals(acl.getScopeType())) {
-                try {
-                    long oltId = Long.parseLong(acl.getScopeId());
-                    if (denied(all, user, "OLT", acl.getScopeId(), "view")) {
-                        hidden.add(oltId);
-                    }
-                } catch (NumberFormatException ignored) {
-                }
+                candidates.add(acl.getScopeId());
             }
         }
         for (GroupMember member : groupMemberMapper.selectList(new LambdaQueryWrapper<GroupMember>()
                 .eq(GroupMember::getMemberType, "OLT"))) {
-            if (denied(all, user, "OLT", String.valueOf(member.getMemberId()), "view")) {
-                hidden.add(member.getMemberId());
+            if (member.getMemberId() != null) {
+                candidates.add(String.valueOf(member.getMemberId()));
+            }
+        }
+        if (isGroupNodeDenied(all, user, ROOT_REF, "view")) {
+            for (OltDevice d : oltDeviceMapper.selectList(new LambdaQueryWrapper<OltDevice>()
+                    .select(OltDevice::getId))) {
+                if (d.getId() != null) {
+                    candidates.add(String.valueOf(d.getId()));
+                }
+            }
+        }
+        Set<Long> hidden = new HashSet<>();
+        for (String ref : candidates) {
+            try {
+                long oltId = Long.parseLong(ref);
+                if (denied(all, user, "OLT", ref, "view")) {
+                    hidden.add(oltId);
+                }
+            } catch (NumberFormatException ignored) {
             }
         }
         return hidden;
@@ -192,7 +247,7 @@ public class DeviceAclService {
         return member == null ? ROOT_REF : member.getGroupRef();
     }
 
-    /** 分组节点的父引用 */
+    /** 分组节点的父引用；分组不存在或已是顶层时回退到 ROOT，保证 ROOT 分组规则对孤儿/顶层设备同样生效 */
     private String parentRefOf(String nodeRef) {
         if (nodeRef == null || !nodeRef.startsWith(GROUP_PREFIX)) {
             return null;
@@ -205,7 +260,7 @@ public class DeviceAclService {
         }
         ResGroup group = groupMapper.selectById(id);
         if (group == null || group.getParentId() == null) {
-            return null;
+            return ROOT_REF;
         }
         return GROUP_PREFIX + group.getParentId();
     }

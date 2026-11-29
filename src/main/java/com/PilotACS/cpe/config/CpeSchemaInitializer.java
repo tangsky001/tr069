@@ -30,10 +30,11 @@ public class CpeSchemaInitializer implements InitializingBean {
                 ts         INTEGER,
                 PRIMARY KEY (device_sn, path)
             )""",
-            "CREATE INDEX IF NOT EXISTS idx_cdp_sn ON cpe_device_param(device_sn)",
+            "DROP INDEX IF EXISTS idx_cdp_sn",
             """
             CREATE TABLE IF NOT EXISTS cpe_model (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_key       TEXT,
                 brand           TEXT NOT NULL,
                 model           TEXT NOT NULL,
                 version         TEXT NOT NULL,
@@ -57,7 +58,15 @@ public class CpeSchemaInitializer implements InitializingBean {
                 writable   INTEGER DEFAULT 0,
                 PRIMARY KEY (model_id, path)
             )""",
-            "CREATE INDEX IF NOT EXISTS idx_cmp_model ON cpe_model_param(model_id)");
+            "CREATE INDEX IF NOT EXISTS idx_cmp_model ON cpe_model_param(model_id)",
+            """
+            CREATE TABLE IF NOT EXISTS cpe_device_identity (
+                device_sn  TEXT    NOT NULL,
+                kind       TEXT    NOT NULL,
+                norm_value TEXT    NOT NULL,
+                PRIMARY KEY (device_sn, kind, norm_value)
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_cdi_val ON cpe_device_identity(norm_value)");
 
     private final JdbcTemplate cpeJdbcTemplate;
 
@@ -70,7 +79,31 @@ public class CpeSchemaInitializer implements InitializingBean {
         for (String sql : CREATE_SQL) {
             cpeJdbcTemplate.execute(sql);
         }
+        ensureModelKeyColumn();
         Logs.info(Logs.Module.CPE, "template.pack 结构校验完成",
                 "表", "cpe_device_param/cpe_model/cpe_model_param");
+    }
+
+    /** 老库幂等补齐 model_key 字段：不存在则补列、建索引并回填数据 */
+    private void ensureModelKeyColumn() {
+        try {
+            List<String> cols = cpeJdbcTemplate.query("PRAGMA table_info(cpe_model)",
+                    (rs, rowNum) -> rs.getString("name"));
+            boolean hasModelKey = cols.stream().anyMatch(c -> "model_key".equalsIgnoreCase(c));
+            if (!hasModelKey) {
+                cpeJdbcTemplate.execute("ALTER TABLE cpe_model ADD COLUMN model_key TEXT");
+            }
+            cpeJdbcTemplate.execute("CREATE INDEX IF NOT EXISTS idx_cm_model_key ON cpe_model(model_key)");
+            cpeJdbcTemplate.update("""
+                    UPDATE cpe_model
+                    SET model_key = CASE
+                        WHEN TRIM(COALESCE(version, '')) = '' THEN TRIM(model)
+                        ELSE TRIM(model) || '_' || TRIM(version)
+                    END
+                    WHERE model_key IS NULL OR model_key = ''
+                    """);
+        } catch (Exception e) {
+            Logs.warn(Logs.Module.CPE, "template.pack 补齐 model_key 字段异常", "原因", e.getMessage());
+        }
     }
 }

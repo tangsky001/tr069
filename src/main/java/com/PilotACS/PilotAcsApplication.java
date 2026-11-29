@@ -6,6 +6,7 @@
 
 package com.PilotACS;
 
+import com.PilotACS.common.log.Logs;
 import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -21,15 +22,12 @@ import org.springframework.scheduling.annotation.EnableScheduling;
         "com.PilotACS.sip.reg", "com.PilotACS.sip.queue", "com.PilotACS.sip.record"})
 public class PilotAcsApplication {
     public static void main(String[] args) {
-        try{
+        try {
             SpringApplication.run(PilotAcsApplication.class, args);
-            System.out.println("PilotACS TR-069 ACS 启动成功");
-        }catch (Exception e) {
-            System.out.println("PilotACS TR-069 ACS 启动失败");
-            e.printStackTrace();
+            Logs.info(Logs.Module.CHECK, "PilotACS TR-069 ACS 启动成功");
+        } catch (Exception e) {
+            Logs.error(Logs.Module.CHECK, "PilotACS TR-069 ACS 启动失败", e);
             System.exit(1);
         }
-        
-        
     }
 }

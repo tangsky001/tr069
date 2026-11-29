@@ -18,7 +18,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 
 /** 业务快照派生 */
 @Service
@@ -65,8 +64,16 @@ public class BusinessSnapshotService {
         Long informMs = longOf(deviceRow.get("last_inform_ms"));
         snapshot.put("registerTime", fmt(bootMs));
         snapshot.put("lastContactTime", fmt(informMs));
-        if (informMs != null && snapshot.get("upTimeSeconds") instanceof Number n) {
-            long up = n.longValue() + Math.max(0, (System.currentTimeMillis() - informMs) / 1000);
+        // 外推 uptime 要用采样时刻（采集时记录的 upTimeCapturedAtMs，兜底 last_inform_ms），
+        // 且只在设备在线、采样点不早于本次开机时才外推——设备重启后老采样值外推出来是错的
+        boolean online = "online".equals(deviceRow.get("status"));
+        Long capturedMs = longOf(snapshot.get("upTimeCapturedAtMs"));
+        if (capturedMs == null) {
+            capturedMs = informMs;
+        }
+        if (online && capturedMs != null && snapshot.get("upTimeSeconds") instanceof Number n
+                && (bootMs == null || capturedMs >= bootMs)) {
+            long up = n.longValue() + Math.max(0, (System.currentTimeMillis() - capturedMs) / 1000);
             snapshot.put("uptimeText", uptimeText(String.valueOf(up)));
         }
     }
@@ -77,19 +84,26 @@ public class BusinessSnapshotService {
         String sn = str(deviceRow.get("sn"));
         String oui = str(deviceRow.get("oui"));
         out.put("title", (oui == null || oui.isBlank() ? "" : oui + "-") + sn);
-        out.put("mac", firstValue(data, "MACAddress"));
+        out.put("mac", deviceMac(data, root));
         out.put("ip", firstValue(data, "ExternalIPAddress"));
         out.put("ponType", ponType(data));
         out.put("opticText", opticText(data));
-        String upTime = data.value(root + "DeviceInfo.UpTime");
+        String upTimePath = root + "DeviceInfo.UpTime";
+        String upTime = data.value(upTimePath);
         if (upTime == null || upTime.isBlank()) {
-            upTime = firstValue(data, "DeviceInfo.UpTime");
+            upTimePath = firstPathWithValue(data, "DeviceInfo.UpTime");
+            upTime = upTimePath == null ? null : data.value(upTimePath);
         }
         if (upTime == null || upTime.isBlank()) {
-            upTime = firstValue(data, "UpTime");
+            upTimePath = firstPathWithValue(data, "UpTime");
+            upTime = upTimePath == null ? null : data.value(upTimePath);
         }
         out.put("uptimeText", uptimeText(upTime));
         out.put("upTimeSeconds", secondsOf(upTime));
+        // 记录 uptime 的采样时刻，refreshTimes 外推时用它而不是 last_inform_ms
+        CpeParam upParam = upTimePath == null ? null : data.get(upTimePath);
+        long capturedAt = upParam != null && upParam.ts() > 0 ? upParam.ts() : System.currentTimeMillis();
+        out.put("upTimeCapturedAtMs", upTime == null || upTime.isBlank() ? null : capturedAt);
         Long bootMs = longOf(deviceRow.get("last_boot_ms"));
         out.put("registerTime", fmt(bootMs));
         out.put("lastContactTime", fmt(longOf(deviceRow.get("last_inform_ms"))));
@@ -118,7 +132,7 @@ public class BusinessSnapshotService {
                         if ((ctype == null || ctype.isBlank()) && (cstat == null || cstat.isBlank())) {
                             continue;
                         }
-                        out.add(wanEntry(data, prefix, kind.equals("WANIPConnection") ? "IP" : "PPP", i));
+                        out.add(wanEntry(data, base, prefix, kind.equals("WANIPConnection") ? "IP" : "PPP", i));
                     }
                 }
             }
@@ -126,14 +140,28 @@ public class BusinessSnapshotService {
         return out;
     }
 
-    private Map<String, Object> wanEntry(DeviceData data, String prefix, String connMode, int instance) {
+    /** WAN 连接挂接的厂商 WAN 链路配置对象名（VLAN 从这里兜底取） */
+    private static final String[] WAN_LINK_CONFIG_OBJECTS = {
+            "X_CT-COM_WANGponLinkConfig", "X_CT-COM_WANEponLinkConfig",
+            "X_CU-COM_WANGponLinkConfig", "X_CU-COM_WANEponLinkConfig",
+            "X_CTC_WANGponLinkConfig", "X_CTC_WANEponLinkConfig",
+            "X_CU_WANGponLinkConfig", "X_CU_WANEponLinkConfig",
+            "X_CUC_WANGponLinkConfig", "X_CUC_WANEponLinkConfig",
+            "X_ZTE-COM_WANGponLinkConfig", "X_ZTE-COM_WANEponLinkConfig",
+            "X_CMCC_WANGponLinkConfig", "X_CMCC_WANEponLinkConfig",
+            "WANGponLinkConfig", "WANEponLinkConfig", "WANEthernetLinkConfig", "WANDSLLinkConfig"};
+    /** WAN 链路配置对象上的 VLAN 叶子名 */
+    private static final String[] WAN_LINK_VLAN_LEAVES = {
+            "VLANIDMark", "X_CT-COM_VLANIDMark", "X_CT-COM_VLAN",
+            "X_CU-COM_VLANIDMark", "X_CU-COM_VLAN", "X_CU-COM_VLANID",
+            "X_CTC_VLANIDMark", "X_CU_VLANIDMark", "X_CU_VLAN", "X_CU_VLANID",
+            "X_CUC_VLANIDMark", "X_ZTE-COM_VLANID", "VLANID"};
+
+    private Map<String, Object> wanEntry(DeviceData data, String connDevBase, String prefix, String connMode, int instance) {
         Map<String, Object> out = new LinkedHashMap<>();
         String name = data.value(prefix + "Name");
-        Map<String, Object> params = new LinkedHashMap<>();
-        for (String p : data.leaves(prefix)) {
-            params.put(p.substring(prefix.length()), data.value(p));
-        }
-        String serviceList = orElse(data.value(prefix + "ServiceList"), vendorParam(params, "servicelist"));
+        Map<String, Object> params = compactSubtreeParams(data, prefix);
+        String serviceList = extractWanServiceList(data, prefix, params);
         out.put("path", prefix);
         out.put("instance", instance);
         out.put("connMode", connMode);
@@ -157,10 +185,223 @@ public class BusinessSnapshotService {
         out.put("title", orElse(name, orElse(serviceList, connMode + " " + instance)));
         out.put("service", orElse(serviceList, orElse(name, connMode)));
         out.put("bindPorts", "");
-        out.put("vlanId", vendorParam(params, "vlanidmark") != null
-                ? vendorParam(params, "vlanidmark") : vendorParam(params, "vlanid"));
+        out.put("vlanId", extractWanVlanId(data, connDevBase, params));
         out.put("params", params);
         return out;
+    }
+
+    /** WAN VLAN 提取：连接参数安全叶子 → 厂商 WAN 链路配置对象 → 链路叶子名模糊匹配 */
+    private static String extractWanVlanId(DeviceData data, String connDevBase, Map<String, Object> params) {
+        String v = findSafeWanVlanParam(params, "vlanidmark");
+        if (v == null) {
+            v = findSafeWanVlanParam(params, "vlanid");
+        }
+        if (v == null) {
+            for (Map.Entry<String, Object> entry : params.entrySet()) {
+                String rawKey = entry.getKey();
+                if (rawKey == null || rawKey.contains(".") || !isSafeWanVlanLeafName(rawKey)) {
+                    continue;
+                }
+                String k = rawKey.toLowerCase(Locale.ROOT);
+                boolean hit = k.equals("x_hw_vlan") || k.equals("x_cu_vlan") || k.equals("x_cu-com_vlan")
+                        || k.equals("x_cuc_vlan") || k.equals("x_ct-com_vlan") || k.equals("x_ctc_vlan")
+                        || k.endsWith("vlanmuxid") || k.endsWith("vlan_id") || k.endsWith("vlanmark")
+                        || k.endsWith("vlantag") || k.equals("vid") || k.endsWith("_vid")
+                        || k.endsWith("-vid") || k.endsWith("vlan");
+                if (hit && entry.getValue() != null && !String.valueOf(entry.getValue()).isBlank()) {
+                    v = String.valueOf(entry.getValue());
+                    break;
+                }
+            }
+        }
+        if (v != null && !"-1".equals(v.trim())) {
+            return v.trim();
+        }
+        if (connDevBase != null) {
+            for (String linkObj : WAN_LINK_CONFIG_OBJECTS) {
+                String linkPrefix = connDevBase + linkObj + ".";
+                for (String leaf : WAN_LINK_VLAN_LEAVES) {
+                    String lv = data.value(linkPrefix + leaf);
+                    if (lv != null && !lv.isBlank() && !"-1".equals(lv.trim())) {
+                        return lv.trim();
+                    }
+                }
+            }
+            for (String p : data.leaves(connDevBase)) {
+                String rel = p.substring(connDevBase.length());
+                int dot = rel.indexOf('.');
+                if (dot <= 0 || rel.indexOf('.', dot + 1) >= 0) {
+                    continue;
+                }
+                String obj = rel.substring(0, dot);
+                String leaf = rel.substring(dot + 1);
+                String lv = isSafeWanLinkOrVlanObject(obj) && isSafeWanVlanLeafName(leaf)
+                        ? data.value(p) : null;
+                if (lv != null && !lv.isBlank() && !"-1".equals(lv.trim())) {
+                    return lv.trim();
+                }
+            }
+            for (String leaf : WAN_LINK_VLAN_LEAVES) {
+                String lv = data.value(connDevBase + leaf);
+                if (lv != null && !lv.isBlank() && !"-1".equals(lv.trim())) {
+                    return lv.trim();
+                }
+            }
+            for (String p : data.leaves(connDevBase)) {
+                String rel = p.substring(connDevBase.length());
+                if (rel.indexOf('.') >= 0 || !isSafeWanVlanLeafName(rel)) {
+                    continue;
+                }
+                String lv = data.value(p);
+                if (lv != null && !lv.isBlank() && !"-1".equals(lv.trim())) {
+                    return lv.trim();
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 是否为安全的 WAN 链路/VLAN 配置对象名（排除组播/IPTV/语音/WiFi 等非 WAN 口对象） */
+    private static boolean isSafeWanLinkOrVlanObject(String objName) {
+        if (objName == null || objName.isBlank() || objName.contains(".")) {
+            return false;
+        }
+        String objLow = objName.toLowerCase(Locale.ROOT);
+        if (!objLow.endsWith("linkconfig") && !objLow.endsWith("vlanconfig")) {
+            return false;
+        }
+        if (objLow.replace("vlan", "").contains("lan")) {
+            return false;
+        }
+        for (String forbid : new String[]{"multicast", "mcast", "iptv", "igmp", "voip", "voice", "sip",
+                "wifi", "wlan", "ssid", "stats", "untag", "group", "policy", "rule", "map", "port",
+                "bridge", "switch"}) {
+            if (objLow.contains(forbid)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 在连接参数里找 VLAN 值（后缀匹配 + 安全叶子名校验） */
+    private static String findSafeWanVlanParam(Map<String, Object> params, String suffixLower) {
+        for (Map.Entry<String, Object> e : params.entrySet()) {
+            String rawKey = e.getKey();
+            if (rawKey == null || rawKey.contains(".") || !isSafeWanVlanLeafName(rawKey)
+                    || !rawKey.toLowerCase(Locale.ROOT).endsWith(suffixLower)
+                    || e.getValue() == null || String.valueOf(e.getValue()).isBlank()) {
+                continue;
+            }
+            return String.valueOf(e.getValue());
+        }
+        return null;
+    }
+
+    /**
+     * 是否为安全的 VLAN 叶子名：名字含 vlan（或 vid 形态），排除组播/IPTV/统计/使能等非 VLAN 值叶子，
+     * 且后缀必须是 vlan 系（vlan/vlanid/vlanidmark/vlan_id/vlanmuxid/vlanmark/vlantag/vid）。
+     */
+    private static boolean isSafeWanVlanLeafName(String leafName) {
+        if (leafName == null || leafName.isBlank() || leafName.contains(".")) {
+            return false;
+        }
+        String low = leafName.toLowerCase(Locale.ROOT);
+        boolean isVidLeaf = low.equals("vid") || low.endsWith("_vid") || low.endsWith("-vid");
+        if ((!low.contains("vlan") && !isVidLeaf) || low.replace("vlan", "").contains("lan")) {
+            return false;
+        }
+        for (String forbid : new String[]{"multicast", "mcast", "iptv", "igmp", "mode", "enable",
+                "disable", "prio", "802", "pbit", "cos", "bind", "untag", "status", "type", "stats",
+                "list", "num", "count", "max", "min", "eth", "ssid", "port", "bridge", "switch",
+                "trans", "policy", "range", "map", "group", "remark", "dscp", "rule"}) {
+            if (low.contains(forbid)) {
+                return false;
+            }
+        }
+        return low.endsWith("vlan") || low.endsWith("vlanid") || low.endsWith("vlanidmark")
+                || low.endsWith("vlan_id") || low.endsWith("vlanmuxid") || low.endsWith("vlanmark")
+                || low.endsWith("vlantag") || isVidLeaf;
+    }
+
+    /** WAN 连接的 ServiceList：先精确叶子名（各厂商私有前缀），再从参数里后缀匹配 */
+    private static String extractWanServiceList(DeviceData data, String prefix, Map<String, Object> params) {
+        for (String leaf : new String[]{"ServiceList", "X_CT-COM_ServiceList", "X_CMCC_ServiceList",
+                "X_HW_SERVICELIST", "X_CTC_ServiceList", "X_CU-COM_ServiceList", "X_CU_ServiceList",
+                "X_CUC_ServiceList", "X_UNICOM_ServiceList", "X_ZTE-COM_ServiceList", "X_CBN_ServiceList"}) {
+            String v = data.value(prefix + leaf);
+            if (v != null && !v.isBlank()) {
+                return v.trim();
+            }
+        }
+        for (Map.Entry<String, Object> entry : params.entrySet()) {
+            String rawKey = entry.getKey();
+            if (rawKey == null || rawKey.contains(".")) {
+                continue;
+            }
+            String k = rawKey.toLowerCase(Locale.ROOT);
+            if (k.endsWith("servicelist") && !k.contains("exservice") && !k.contains("specialservice")
+                    && entry.getValue() != null && !String.valueOf(entry.getValue()).isBlank()) {
+                return String.valueOf(entry.getValue()).trim();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 子树参数紧凑化（展示用）：剔除统计/关联设备/编解码等噪音子树和密码类叶子，
+     * 值做 SIP URI 脱敏（sip:password@host → sip:******@host）。
+     */
+    public static Map<String, Object> compactSubtreeParams(DeviceData data, String prefix) {
+        Map<String, Object> params = new LinkedHashMap<>();
+        for (String p : data.leaves(prefix)) {
+            String rel = p.substring(prefix.length());
+            if (rel.isEmpty() || rel.startsWith("Stats.") || rel.contains(".Stats.")
+                    || rel.startsWith("AssociatedDevice.") || rel.contains(".AssociatedDevice.")
+                    || rel.startsWith("WMMParameter.") || rel.contains(".WMMParameter.")
+                    || rel.startsWith("NeighborAP.") || rel.contains(".NeighborAP.")
+                    || rel.startsWith("PortMapping.") || rel.contains(".PortMapping.")
+                    || rel.startsWith("PreSharedKey.") || rel.startsWith("WEPKey.")
+                    || rel.startsWith("Codec.") || rel.startsWith("VoiceProcessing.")
+                    || com.PilotACS.cpe.store.CpeStore.isSecretLeaf(p)) {
+                continue;
+            }
+            String v = data.value(p);
+            if (v == null || v.isBlank()) {
+                continue;
+            }
+            params.put(rel, sanitizeSipUri(v));
+        }
+        return params;
+    }
+
+    /**
+     * SIP URI 脱敏：userinfo（冒号到 @ 之间的密码）替换为 ******，其余保持原样。
+     * 不是 sip(s): URI 或没有 userinfo 时原样返回。
+     */
+    public static String sanitizeSipUri(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return raw;
+        }
+        String low = raw.toLowerCase(Locale.ROOT);
+        int schemeIdx = low.indexOf("sips:");
+        int schemeLen = 5;
+        if (schemeIdx < 0) {
+            schemeIdx = low.indexOf("sip:");
+            schemeLen = 4;
+        }
+        if (schemeIdx < 0) {
+            return raw;
+        }
+        int afterScheme = schemeIdx + schemeLen;
+        int at = raw.indexOf('@', afterScheme);
+        if (at < 0) {
+            return raw;
+        }
+        int colon = raw.indexOf(':', afterScheme);
+        if (colon < 0 || colon >= at) {
+            return raw;
+        }
+        return raw.substring(0, colon + 1) + "******" + raw.substring(at);
     }
 
     /**
@@ -315,16 +556,23 @@ public class BusinessSnapshotService {
                 String ssidPath = ssidBase + i + ".";
                 String apPath = findApForSsid(data, i);
                 String radioBand = bandOfTr181(data, ssidPath);
+                Boolean en = boolValue(data, ssidPath + "Enable", null);
+                String st = data.value(ssidPath + "Status");
+                // 有 Status 用 Status，没上报才退回 Enable 推导
+                boolean up = st != null && !st.isBlank()
+                        ? "Up".equalsIgnoreCase(st) : Boolean.TRUE.equals(en);
+                String statusText = st != null && !st.isBlank() ? st : (up ? "Up" : "Down");
                 out.add(wifiEntry(ssidPath, i,
                         data.value(ssidPath + "SSID"),
-                        boolValue(data, ssidPath + "Enable", null),
-                        boolValue(data, ssidPath + "Enable", null),
-                        "TR-181",
+                        en,
+                        up,
+                        statusText,
                         radioBand,
                         apPath == null ? null : data.value(apPath + "Security.ModeEnabled"),
                         apPath == null ? null : orElse(data.value(apPath + "Security.KeyPassphrase"),
                                 data.value(apPath + "Security.PreSharedKey")),
-                        data));
+                        data,
+                        null));
             }
             return out;
         }
@@ -337,22 +585,56 @@ public class BusinessSnapshotService {
             }
             for (int i : ids) {
                 String p = base + i + ".";
-                String band = bandOfRfBand(data.value(p + "X_CMCC_RFBand"));
-                if (band == null) {
-                    band = bandOfTr098(data.value(p + "Standard"));
-                }
+                // 频段：各厂商私有 RFBand → OperatingFrequencyBand → Channel → Standard
+                String rfBand = orElse(data.value(p + "X_CMCC_RFBand"),
+                        orElse(data.value(p + "X_HW_RFBand"),
+                                orElse(data.value(p + "X_CT-COM_RFBand"),
+                                        orElse(data.value(p + "X_CU-COM_RFBand"),
+                                                orElse(data.value(p + "X_CTC_RFBand"),
+                                                        orElse(data.value(p + "X_CU_RFBand"),
+                                                                orElse(data.value(p + "RFBand"),
+                                                                        data.value(p + "OperatingFrequencyBand"))))))));
+                String band = bandOfRfBand(rfBand);
                 if (band == null) {
                     band = bandOfChannel(data.value(p + "Channel"));
+                }
+                if (band == null) {
+                    band = bandOfTr098(orElse(data.value(p + "Standard"),
+                            data.value(p + "OperatingStandards")));
+                }
+                // 加密：BeaconType=None/Basic 是实锤，先判显式明文/基础加密，再按各厂商 WPA 系叶子取
+                String beacon = data.value(p + "BeaconType");
+                String basicEnc = data.value(p + "BasicEncryptionModes");
+                Boolean explicitEncrypted = null;
+                if (beacon != null && !beacon.isBlank()) {
+                    if ("None".equalsIgnoreCase(beacon.trim())) {
+                        explicitEncrypted = false;
+                    } else if ("Basic".equalsIgnoreCase(beacon.trim())) {
+                        explicitEncrypted = basicEnc != null && !basicEnc.isBlank()
+                                && !"None".equalsIgnoreCase(basicEnc.trim());
+                    }
+                }
+                String encVal = orElse(data.value(p + "X_HW_WPAand11iEncryptionModes"),
+                        orElse(data.value(p + "IEEE11iEncryptionModes"),
+                                orElse(data.value(p + "WPAEncryptionModes"),
+                                        Boolean.FALSE.equals(explicitEncrypted)
+                                                ? "None" : data.value(p + "WEPKeyIndex"))));
+                if (Boolean.FALSE.equals(explicitEncrypted)) {
+                    encVal = "None";
                 }
                 out.add(wifiEntry(p, i,
                         data.value(p + "SSID"),
                         boolValue(data, p + "Enable", null),
-                        "Up".equals(data.value(p + "Status")),
+                        "Up".equalsIgnoreCase(data.value(p + "Status")),
                         data.value(p + "Status"),
                         band,
-                        orElse(data.value(p + "WPAEncryptionModes"), data.value(p + "WEPKeyIndex")),
-                        orElse(data.value(p + "KeyPassphrase"), data.value(p + "PreSharedKey")),
-                        data));
+                        encVal,
+                        orElse(data.value(p + "PreSharedKey.1.KeyPassphrase"),
+                                orElse(data.value(p + "KeyPassphrase"),
+                                        orElse(data.value(p + "PreSharedKey.1.PreSharedKey"),
+                                                data.value(p + "PreSharedKey")))),
+                        data,
+                        explicitEncrypted));
             }
         }
         return out;
@@ -360,7 +642,7 @@ public class BusinessSnapshotService {
 
     private Map<String, Object> wifiEntry(String path, int instance, String ssid, Boolean enabled,
                                           boolean up, String statusText, String band, String encryptionValue,
-                                          String keyValue, DeviceData data) {
+                                          String keyValue, DeviceData data, Boolean explicitEncrypted) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("path", path);
         out.put("instance", instance);
@@ -370,25 +652,30 @@ public class BusinessSnapshotService {
         out.put("statusText", statusText);
         out.put("ssid", ssid);
         out.put("encryptionValue", encryptionValue);
-        out.put("encrypted", encryptionValue != null
-                && !encryptionValue.isBlank()
-                && !"NONE".equalsIgnoreCase(encryptionValue)
-                && !"None".equals(encryptionValue));
+        boolean encrypted = explicitEncrypted != null ? explicitEncrypted
+                : encryptionValue != null && !encryptionValue.isBlank()
+                && !"NONE".equalsIgnoreCase(encryptionValue.trim())
+                && !"Open".equalsIgnoreCase(encryptionValue.trim());
+        out.put("encrypted", encrypted);
         out.put("keyValue", keyValue);
-        Map<String, Object> params = new LinkedHashMap<>();
-        for (String p : data.leaves(path)) {
-            params.put(p.substring(path.length()), data.value(p));
-        }
-        out.put("params", params);
+        out.put("params", compactSubtreeParams(data, path));
         return out;
     }
 
     private String findApForSsid(DeviceData data, int ssidInstance) {
         String suffix = "SSID." + ssidInstance + ".";
         for (String p : data.allPaths("Device.WiFi.AccessPoint.")) {
-            if (p.endsWith(".SSIDReference") && data.value(p) != null
-                    && data.value(p).endsWith(suffix)) {
-                return p.substring(0, p.lastIndexOf('.'));
+            String ref = data.value(p);
+            if (ref == null || !p.endsWith(".SSIDReference")) {
+                continue;
+            }
+            // SSIDReference 可能不带结尾点，归一再比对
+            String norm = ref.trim();
+            if (!norm.endsWith(".")) {
+                norm = norm + ".";
+            }
+            if (norm.endsWith(suffix)) {
+                return p.substring(0, p.lastIndexOf('.') + 1);
             }
         }
         return null;
@@ -398,39 +685,86 @@ public class BusinessSnapshotService {
         String lower = data.value(ssidPath + "LowerLayers");
         if (lower != null) {
             for (String ref : lower.split(",")) {
-                String radio = "Device." + ref.trim();
+                String r = ref.trim();
+                if (r.isEmpty()) {
+                    continue;
+                }
+                // LowerLayers 可能已是绝对路径，避免重复拼 Device. 前缀
+                String radio = r.startsWith("Device.") ? r : "Device." + r;
                 if (!radio.endsWith(".")) {
                     radio += ".";
                 }
                 String band = data.value(radio + "OperatingFrequencyBand");
-                if (band != null) {
-                    return band.contains("2.4") ? "2.4G" : band.contains("5") ? "5.8G" : band;
+                if (band == null || band.isBlank()) {
+                    continue;
                 }
+                return band.contains("2.4") ? "2.4G" : band.contains("5") ? "5.8G" : band;
             }
         }
         return null;
     }
 
+    /**
+     * Standard/OperatingStandards 解析频段：逐字符扫描 802.11 代次，
+     * ac/a → 5G，b/g → 2.4G，ax/be 两边都有先跳过（双频段判不出返回 null），
+     * mixed/auto 这类含混写法不强行判定。
+     */
     private String bandOfTr098(String standard) {
         if (standard == null || standard.isBlank()) {
             return null;
         }
-        Set<String> toks = Set.of(standard.toLowerCase().split("[,;\\s]+"));
-        boolean b5 = toks.contains("a") || toks.contains("ac");
-        boolean b24 = toks.contains("b") || toks.contains("g") || toks.contains("n");
-        if (b5 && b24) {
-            return "2.4G+5.8G";
+        String cleaned = standard.toLowerCase(Locale.ROOT).replace("802.11", "");
+        boolean b5 = false;
+        boolean b24 = false;
+        for (String raw : cleaned.split("[,;/\\s]+")) {
+            String t = raw.trim();
+            if (t.isEmpty() || "auto".equals(t) || "mixed".equals(t)) {
+                continue;
+            }
+            int i = 0;
+            while (i < t.length()) {
+                if (t.startsWith("ax", i) || t.startsWith("be", i)) {
+                    i += 2;
+                    continue;
+                }
+                if (t.startsWith("ac", i)) {
+                    b5 = true;
+                    i += 2;
+                    continue;
+                }
+                char c = t.charAt(i++);
+                if (c == 'a') {
+                    b5 = true;
+                    continue;
+                }
+                if (c == 'b' || c == 'g') {
+                    b24 = true;
+                }
+            }
         }
-        return b5 ? "5.8G" : b24 ? "2.4G" : null;
+        if (b5 && !b24) {
+            return "5.8G";
+        }
+        if (b24 && !b5) {
+            return "2.4G";
+        }
+        return null;
     }
 
-    /** CMCC 私有 RFBand 换算频段 */
+    /** RFBand 换算频段：数字 0/1，也兼容文本 "2.4GHz"/"5G" 写法 */
     private String bandOfRfBand(String rfBand) {
         if (rfBand == null || rfBand.isBlank()) {
             return null;
         }
+        String low = rfBand.trim().toLowerCase(Locale.ROOT);
+        if (low.contains("2.4")) {
+            return "2.4G";
+        }
+        if (low.contains("5g") || low.contains("5.8")) {
+            return "5.8G";
+        }
         try {
-            int v = (int) Double.parseDouble(rfBand.trim());
+            int v = (int) Double.parseDouble(low);
             return switch (v) {
                 case 0 -> "2.4G";
                 case 1 -> "5.8G";
@@ -465,7 +799,8 @@ public class BusinessSnapshotService {
             for (int profile : data.instances(profileBase)) {
                 String lineBase = profileBase + profile + ".Line.";
                 for (int line : data.instances(lineBase)) {
-                    Map<String, Object> entry = sipEntry(data, lineBase + line + ".", line);
+                    Map<String, Object> entry = sipEntry(data, lineBase + line + ".",
+                            profileBase + profile + ".", line);
                     if (entry != null) {
                         out.add(entry);
                     }
@@ -475,11 +810,8 @@ public class BusinessSnapshotService {
         return out;
     }
 
-    private Map<String, Object> sipEntry(DeviceData data, String prefix, int line) {
-        Map<String, Object> params = new LinkedHashMap<>();
-        for (String p : data.leaves(prefix)) {
-            params.put(p.substring(prefix.length()), data.value(p));
-        }
+    private Map<String, Object> sipEntry(DeviceData data, String prefix, String profilePrefix, int line) {
+        Map<String, Object> params = compactSubtreeParams(data, prefix);
         boolean hasData = params.values().stream().anyMatch(v -> v != null && !String.valueOf(v).isBlank());
         if (!hasData) {
             return null;
@@ -487,51 +819,105 @@ public class BusinessSnapshotService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("path", prefix);
         out.put("line", line);
-        String number = orElse(data.value(prefix + "DirectoryNumber"),
+        String number = cleanSipNumber(orElse(data.value(prefix + "DirectoryNumber"),
                 orElse(data.value(prefix + "SIP.URI"),
                         orElse(data.value(prefix + "SIP.AuthUserName"),
-                                orElse(vendorParam(params, "uri"), vendorParam(params, "authusername")))));
-        if (number != null && number.contains("@")) {
-            number = number.substring(0, number.indexOf('@'));
-        }
+                                orElse(vendorParam(params, "uri"), vendorParam(params, "authusername"))))));
         out.put("number", number);
+        // 服务器：线路级各写法 → Profile 级各写法，逐级兜底
         String server = orElse(data.value(prefix + "ProxyServer"), data.value(prefix + "SIPProxyServer"));
         server = orElse(server, data.value(prefix + "RegistrarServer"));
+        server = orElse(server, data.value(profilePrefix + "SIP.ProxyServer"));
+        server = orElse(server, data.value(profilePrefix + "ProxyServer"));
+        server = orElse(server, data.value(profilePrefix + "SIP.RegistrarServer"));
+        server = orElse(server, data.value(profilePrefix + "RegistrarServer"));
         out.put("server", server);
         String status = orElse(data.value(prefix + "Status"), data.value(prefix + "SIPRegisterStatus"));
         status = orElse(status, data.value(prefix + "RegisterStatus"));
-        String low = status == null ? "" : status.toLowerCase();
-        boolean registered = low.equals("up") || low.contains("ok")
-                || (low.contains("registered") && !low.contains("unregistered") && !low.contains("registering"));
         out.put("statusText", sipStatusText(status));
-        out.put("registered", registered);
+        out.put("registered", isSipRegistered(status));
         out.put("params", params);
         return out;
     }
 
-    /** SIP 注册状态归一成中文文案 */
-    private String sipStatusText(String status) {
+    /** 是否已注册（基于状态文案归一结果） */
+    public static boolean isSipRegistered(String status) {
+        return "已注册".equals(sipStatusText(status));
+    }
+
+    /**
+     * 从 SIP 号码原始值里提取纯号码：取 &lt;...&gt; 内部分、剥 sip(s):/tel: 前缀、
+     * 截 @ 后域名、截 ; 参数。剥不出有效内容返回 null。
+     */
+    public static String cleanSipNumber(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String s = raw.trim();
+        int lt = s.indexOf('<');
+        if (lt >= 0) {
+            int gt = s.indexOf('>', lt + 1);
+            s = gt > lt ? s.substring(lt + 1, gt).trim() : s.substring(lt + 1).trim();
+        }
+        if (s.isEmpty()) {
+            return null;
+        }
+        String low = s.toLowerCase(Locale.ROOT);
+        boolean hasScheme = false;
+        if (low.startsWith("sips:")) {
+            s = s.substring(5).trim();
+            hasScheme = true;
+        } else if (low.startsWith("sip:")) {
+            s = s.substring(4).trim();
+            hasScheme = true;
+        } else if (low.startsWith("tel:")) {
+            s = s.substring(4).trim();
+            hasScheme = true;
+        }
+        int at = s.indexOf('@');
+        if (at >= 0) {
+            s = s.substring(0, at).trim();
+        }
+        int semi = s.indexOf(';');
+        if (semi >= 0) {
+            s = s.substring(0, semi).trim();
+        }
+        // 有协议前缀或 @ 分隔时，冒号后是端口/密码，去掉
+        int colon = s.indexOf(':');
+        if (colon >= 0 && (hasScheme || at >= 0)) {
+            s = s.substring(0, colon).trim();
+        }
+        return s.isEmpty() ? null : s;
+    }
+
+    /** SIP 注册状态归一成中文文案（覆盖注销中/初始化中等更多设备状态） */
+    public static String sipStatusText(String status) {
         if (status == null || status.isBlank()) {
             return null;
         }
-        String low = status.toLowerCase();
-        if (low.equals("up") || low.contains("registered") && !low.contains("unregistered")
-                && !low.contains("registering") && !low.contains("error") && !low.contains("fail")) {
-            return "已注册";
+        String low = status.trim().toLowerCase(Locale.ROOT);
+        if (low.contains("error") || low.contains("fail")) {
+            return "注册失败";
         }
-        if (low.contains("unregistered")) {
+        if (low.contains("unregistering")) {
+            return "注销中";
+        }
+        if (low.contains("unregistered") || low.equals("down")) {
             return "未注册";
         }
         if (low.contains("registering")) {
             return "注册中";
         }
+        if (low.contains("initializing") || low.equals("quiescent")) {
+            return "初始化中";
+        }
         if (low.contains("disabled")) {
             return "未启用";
         }
-        if (low.contains("error") || low.contains("fail")) {
-            return "注册失败";
+        if (low.equals("up") || low.equals("ok") || low.contains("registered")) {
+            return "已注册";
         }
-        return status;
+        return status.trim();
     }
 
     private String ponType(DeviceData data) {
@@ -544,10 +930,196 @@ public class BusinessSnapshotService {
     }
 
     private String opticText(DeviceData data) {
+        String bestPath = null;
+        String bestVal = null;
+        String fallbackPath = null;
+        String fallbackVal = null;
         for (String p : data.allPaths("")) {
-            String leaf = p.substring(p.lastIndexOf('.') + 1);
-            if (leaf.contains("RxPower") && data.value(p) != null) {
-                return "收光 " + data.value(p) + " dBm";
+            String v;
+            if (!isRxPowerPath(p) || (v = data.value(p)) == null || v.isBlank()) {
+                continue;
+            }
+            String leaf = p.substring(p.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+            if ("rxpower".equals(leaf)) {
+                bestPath = p;
+                bestVal = v;
+                break;
+            }
+            if (fallbackPath != null) {
+                continue;
+            }
+            fallbackPath = p;
+            fallbackVal = v;
+        }
+        String chosenPath = bestPath != null ? bestPath : fallbackPath;
+        String chosenVal = bestVal != null ? bestVal : fallbackVal;
+        return formatRxPowerText(chosenPath, chosenVal);
+    }
+
+    /** 从台账页 biz 参数里挑收光功率条目：优先叶子名恰为 RxPower 的，否则第一条收光类 */
+    public static Map.Entry<String, String> pickRxPowerEntry(Map<String, String> bizParams) {
+        if (bizParams == null || bizParams.isEmpty()) {
+            return null;
+        }
+        Map.Entry<String, String> fallback = null;
+        for (Map.Entry<String, String> e : bizParams.entrySet()) {
+            String k = e.getKey();
+            String v = e.getValue();
+            if (k == null || v == null || v.isBlank() || !isRxPowerPath(k)) {
+                continue;
+            }
+            String leaf = k.substring(k.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+            if ("rxpower".equals(leaf)) {
+                return e;
+            }
+            if (fallback == null) {
+                fallback = e;
+            }
+        }
+        return fallback;
+    }
+
+    /** 台账页收光值（只取值不带文案） */
+    public static String pickRxPowerValue(Map<String, String> bizParams) {
+        Map.Entry<String, String> e = pickRxPowerEntry(bizParams);
+        return e == null ? null : e.getValue();
+    }
+
+    /**
+     * 是否收光功率类路径：排除阈值/告警类和 High/Low/Min/Max 修饰叶子；
+     * RxPower 叶子直接认，SignalLevel 叶子只在光/PON/收发器路径下认。
+     */
+    private static boolean isRxPowerPath(String fullPath) {
+        if (fullPath == null || fullPath.isBlank()) {
+            return false;
+        }
+        String lower = fullPath.toLowerCase(Locale.ROOT);
+        if (lower.contains("threshold") || lower.contains("alarm") || lower.contains("warn")) {
+            return false;
+        }
+        int dot = lower.lastIndexOf('.');
+        String leaf = dot < 0 ? lower : lower.substring(dot + 1);
+        if (leaf.contains("high") || leaf.contains("low") || leaf.contains("min") || leaf.contains("max")) {
+            return false;
+        }
+        if (leaf.endsWith("rxpower")) {
+            return true;
+        }
+        if ("signallevel".equals(leaf)) {
+            return lower.contains("optic") || lower.contains("pon") || lower.contains("transceiver");
+        }
+        return false;
+    }
+
+    public static String formatRxPowerText(String raw) {
+        return formatRxPowerText(null, raw);
+    }
+
+    /**
+     * 收光功率文案化。各厂商原始值形态不一：裸 dBm 负数、mW/uW、0~65535 的内部整数
+     * （XPON TransceiverRxPower 是 0.1dB 步进，其余按量级猜 -x.xx dBm / -x.x dB）、
+     * "收光 -18.5dBm" 带单位等。判不出返回 null，无光（-inf/超界）返回"收光 无光"。
+     */
+    public static String formatRxPowerText(String path, String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String s = raw.trim();
+        String low = s.toLowerCase(Locale.ROOT);
+        if (low.equals("--") || low.equals("n/a") || low.equals("null") || low.equals("nan")) {
+            return null;
+        }
+        if (low.equals("-inf") || low.equals("-infinity") || low.equals("inf") || low.equals("infinity")
+                || low.equals("-2147483648")) {
+            return "收光 无光";
+        }
+        String explicitUnit = null;
+        if (low.endsWith("dbm")) {
+            explicitUnit = "dbm";
+            s = s.substring(0, s.length() - 3).trim();
+        } else if (low.endsWith("mw")) {
+            explicitUnit = "mw";
+            s = s.substring(0, s.length() - 2).trim();
+        } else if (low.endsWith("uw") || low.endsWith("µw") || low.endsWith("μw")) {
+            explicitUnit = "uw";
+            s = s.substring(0, s.length() - 2).trim();
+        }
+        double v;
+        try {
+            v = Double.parseDouble(s);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        if (Double.isNaN(v)) {
+            return null;
+        }
+        if (Double.isInfinite(v)) {
+            return "收光 无光";
+        }
+        double dbm;
+        if ("dbm".equals(explicitUnit)) {
+            dbm = v;
+        } else if ("mw".equals(explicitUnit)) {
+            if (v <= 0) {
+                return "收光 无光";
+            }
+            dbm = 10.0 * Math.log10(v);
+        } else if ("uw".equals(explicitUnit)) {
+            if (v <= 0) {
+                return "收光 无光";
+            }
+            dbm = 10.0 * Math.log10(v / 1000.0);
+        } else {
+            // 无单位：正数是内部编码值，负数是裸 dBm 或定标整数
+            if (v == 0) {
+                return "收光 无光";
+            }
+            if (path != null && path.contains(".XPON.") && path.toLowerCase(Locale.ROOT).endsWith(".transceiver.rxpower")) {
+                // 华为 XPON TransceiverRxPower：0.1dB 步进
+                dbm = v / 10.0;
+            } else if (v < 0) {
+                dbm = v > -50 ? v : (v >= -4000 ? v / 100 : v / 1000);
+            } else {
+                if (v >= 65534) {
+                    return null;
+                }
+                dbm = v < 1 ? 10.0 * Math.log10(v) : 10.0 * Math.log10(v / 10000.0);
+            }
+        }
+        if (Double.isNaN(dbm) || Double.isInfinite(dbm) || dbm <= -40) {
+            return "收光 无光";
+        }
+        return String.format(Locale.ROOT, "收光 %.2f dBm", dbm);
+    }
+
+    /** 设备 MAC：优先设备信息/WAN 连接/以太网配置里的权威 MAC，排除 Hosts/关联设备里的邻居 MAC */
+    private String deviceMac(DeviceData data, String root) {
+        String fallback = null;
+        for (String p : data.allPaths("")) {
+            String v;
+            if ((!p.endsWith(".MACAddress") && !p.endsWith(".BaseMACAddress") && !p.endsWith(".MacAddress"))
+                    || p.contains(".Hosts.") || p.contains(".AssociatedDevice.") || p.contains(".NeighborAP.")
+                    || (v = data.value(p)) == null || v.isBlank()) {
+                continue;
+            }
+            if (p.contains("DeviceInfo.") || p.contains("WANConnectionDevice.")
+                    || p.contains("LANEthernetInterfaceConfig.") || p.contains("Ethernet.Interface.")) {
+                return v.trim();
+            }
+            if (fallback == null) {
+                fallback = v.trim();
+            }
+        }
+        return fallback;
+    }
+
+    private String firstPathWithValue(DeviceData data, String suffix) {
+        for (String p : data.allPaths("")) {
+            if (p.endsWith(suffix)) {
+                String v = data.value(p);
+                if (v != null && !v.isBlank()) {
+                    return p;
+                }
             }
         }
         return null;

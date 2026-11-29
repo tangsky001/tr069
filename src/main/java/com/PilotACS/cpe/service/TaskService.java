@@ -144,7 +144,7 @@ public class TaskService {
         }
         CompletableFuture<Void> signal = taskWaitRegistry.register(taskId);
         try {
-            long deadline = System.currentTimeMillis() + timeoutSeconds * 1000L;
+            long deadline = System.currentTimeMillis() + Math.max(1, timeoutSeconds) * 1000L;
             while (System.currentTimeMillis() < deadline) {
                 Map<String, Object> task = store.getTask(taskId);
                 if (task == null) {
@@ -161,6 +161,54 @@ public class TaskService {
         } finally {
             taskWaitRegistry.unregister(taskId, signal);
             waitPermits.release();
+        }
+    }
+
+    /**
+     * 复用已有任务后补一次唤醒：任务在库里但可能还没进会话队列/派发队列，
+     * 会话活着就踢一跳，离线就走 Redis 派发队列反踢。
+     */
+    public void wakeIfIdle(String sn, long taskId) {
+        if (sn == null || sn.isBlank() || taskId <= 0) {
+            return;
+        }
+        CwmpSession session = cwmpService.findSessionBySn(sn);
+        if (session != null && !session.isEnded()) {
+            deliveryWaiter.signal(sn);
+            return;
+        }
+        boolean queued = redisTaskQueue.enqueue(sn, taskId);
+        if (!queued) {
+            taskDispatcher.wakeNow(sn, taskId);
+        }
+    }
+
+    /**
+     * 撤销还在排队的任务（同步等待超时收口用）：
+     * 正在执行的（session.current）不动，只摘会话队列里排队的，再落库标 fail(cancel) 并唤醒等待方。
+     */
+    public boolean cancelQueuedTask(long taskId, String sn, String reason) {
+        if (taskId <= 0 || sn == null || sn.isBlank()) {
+            return false;
+        }
+        var lock = cwmpService.lockFor(sn);
+        lock.lock();
+        try {
+            CwmpSession session = cwmpService.findSessionBySn(sn);
+            if (session != null && !session.isEnded()) {
+                if (session.getCurrent() != null && session.getCurrent().getTaskId() == taskId) {
+                    return false;
+                }
+                session.getQueue().removeIf(r -> r.getTaskId() == taskId);
+            }
+            boolean cancelled = store.cancelQueuedTask(taskId, reason);
+            if (cancelled) {
+                taskWaitRegistry.signalDone(taskId);
+                Logs.info(Logs.Module.CPE_PUSH, "排队任务已撤销", "sn", sn, "任务", taskId, "原因", reason);
+            }
+            return cancelled;
+        } finally {
+            lock.unlock();
         }
     }
 

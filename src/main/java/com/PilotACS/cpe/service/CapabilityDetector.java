@@ -31,12 +31,19 @@ public class CapabilityDetector {
     private static final Pattern WIFI_RADIO_TR181 = Pattern.compile("\\.WiFi\\.Radio\\.(\\d+)\\.");
     private static final Pattern SIP_LINE =
             Pattern.compile("\\.VoiceService\\.(\\d+)\\.VoiceProfile\\.(\\d+)\\.Line\\.(\\d+)\\.");
+    /** WiFi 证据叶子白名单（频段读不出来时给前端反馈的采样范围，避免把密码类叶子带出来） */
+    private static final Set<String> SAFE_WIFI_HINT_LEAVES = Set.of("standard", "operatingstandards",
+            "supportedstandards", "channel", "possiblechannels", "frequencyband", "operatingfrequencyband",
+            "supportedfrequencybands", "rfband", "x_hw_rfband", "x_cmcc_rfband", "x_ct-com_rfband",
+            "x_cu_rfband", "wifiband", "wirelessmode", "wifimode", "ssid", "enable", "status");
 
     /** 实测能力 */
     public Map<String, Object> detect(DeviceData data, String root) {
         Map<String, Object> detected = new LinkedHashMap<>();
         detected.put("lanPortCount", detectLanPorts(data, root));
-        detected.put("lanSpeedMbps", detectLanSpeed(data, root));
+        int[] speedMeta = detectLanSpeedMeta(data, root);
+        detected.put("lanSpeedMbps", speedMeta[0]);
+        detected.put("lanSpeedAuto", speedMeta[1] == 1);
         detected.put("wifiBands", detectWifiBands(data, root));
         detected.put("sipCount", detectSipLines(data));
         return detected;
@@ -47,20 +54,35 @@ public class CapabilityDetector {
         return LanPortCatalog.declaredCount(data, root);
     }
 
-    private int detectLanSpeed(DeviceData data, String root) {
+    /** 网口速率实测：MaxBitRate 各厂商写法 + CurrentBitRate/EthernetLinkStatus，顺带记录自协商证据 */
+    private int[] detectLanSpeedMeta(DeviceData data, String root) {
         int max = 0;
+        boolean sawAuto = false;
         for (String p : data.allPaths("")) {
+            Matcher m181;
+            boolean isTr098 = LAN_IF_TR098.matcher(p).find();
+            m181 = isTr098 ? null : LAN_IF_TR181.matcher(p);
+            String up;
+            if (!isTr098 && (m181 == null || !m181.find()
+                    || (up = data.value(p.substring(0, m181.end()) + "Upstream")) != null
+                    && up.matches("(?i)1|true"))) {
+                continue;
+            }
             String leaf = p.substring(p.lastIndexOf('.') + 1);
-            if (!leaf.equals("MaxBitRate") && !leaf.equals("EthernetLinkStatus")) {
+            if (!leaf.equals("MaxBitRate") && !leaf.equals("X_HW_MaxBitRate")
+                    && !leaf.equals("CurrentBitRate") && !leaf.equals("EthernetLinkStatus")) {
                 continue;
             }
             String v = data.value(p);
             if (v == null || v.isBlank()) {
                 continue;
             }
+            if (v.trim().equalsIgnoreCase("Auto") || v.trim().toLowerCase().contains("auto")) {
+                sawAuto = true;
+            }
             max = Math.max(max, parseMbps(v));
         }
-        return max;
+        return new int[]{max, sawAuto ? 1 : 0};
     }
 
     /** 口径换算为 Mbps */
@@ -139,24 +161,30 @@ public class CapabilityDetector {
             }
         }
 
+        Set<String> physicalRadios = new LinkedHashSet<>();
+        for (String r : radios) {
+            if (r.startsWith("t181:")) {
+                physicalRadios.add(r);
+            }
+        }
+        int n = physicalRadios.size();
         Set<String> bands = new LinkedHashSet<>();
         clear.values().forEach(bands::addAll);
         boolean has2 = bands.contains("2.4G");
         boolean has5 = bands.contains("5G");
-        for (Set<String> amb : ambiguous.values()) {
-            if (has2 && !has5) {
-                bands.add("5G");
-            } else if (has5 && !has2) {
-                bands.add("2.4G");
-            } else if (!has2 && !has5 && radios.size() >= 2) {
-                bands.addAll(amb);
+        // 模糊证据（ax/n/be 双频通用）只在 TR-181 双射频机型上按对侧证据归并，
+        // 单射频/其它口径不下结论，避免把双频报成单频
+        for (Map.Entry<String, Set<String>> e : ambiguous.entrySet()) {
+            if (clear.containsKey(e.getKey()) || !e.getKey().startsWith("t181:")) {
+                continue;
             }
-        }
-        if (!has2 && !has5 && radios.size() == 1 && !ambiguous.isEmpty()) {
-            bands.add("2.4G");
-        }
-        if (bands.contains("5G")) {
-            bands.add("2.4G");
+            if (has2 && !has5 && n >= 2) {
+                bands.add("5G");
+                has5 = true;
+            } else if (has5 && !has2 && n >= 2) {
+                bands.add("2.4G");
+                has2 = true;
+            }
         }
         return new ArrayList<>(bands);
     }
@@ -169,6 +197,11 @@ public class CapabilityDetector {
     private void parseStandard(String token, String radio,
                                Map<String, Set<String>> clear, Map<String, Set<String>> ambiguous) {
         String t = token.replace("802.11", "").trim().toLowerCase();
+        // auto/mixed 等含混 token 不作频段证据（"auto" 里的 a 不是 5G 证据）
+        if (t.isEmpty() || "auto".equals(t) || "mixed".equals(t)
+                || "none".equals(t) || "off".equals(t) || "disabled".equals(t)) {
+            return;
+        }
         boolean fuzzy = false;
         for (int i = 0; i < t.length(); ) {
             if (t.startsWith("ax", i)) {
@@ -245,12 +278,23 @@ public class CapabilityDetector {
             addCheck(checks, reasons, "网口数量", String.valueOf(dLan), dLan >= lanPorts,
                     lanPorts + " 口");
         }
-        // 网口速率（申报口径如 10/100 或 10/100/1000，取最大值比对）
+        // 网口速率（申报口径如 10/100 或 10/100/1000，取最大值比对；申报自动不强制比对）
+        boolean lanSpeedAuto = Boolean.TRUE.equals(detected.get("lanSpeedAuto"));
         String lanSpeed = str(declared.get("lanSpeed"));
         if (lanSpeed != null && !lanSpeed.isBlank()) {
-            int declaredMax = maxNum(lanSpeed);
-            addCheck(checks, reasons, "网口速率", speedText(dSpeed), dSpeed >= declaredMax,
-                    speedText(declaredMax));
+            if (lanSpeed.contains("自动") || "auto".equalsIgnoreCase(lanSpeed.trim())) {
+                addSkip(checks, "网口速率", "申报自动，不强制比对");
+            } else {
+                int declaredMax = maxNum(lanSpeed);
+                if (dSpeed == 0 && lanSpeedAuto) {
+                    addCheck(checks, reasons, "网口速率", "自动协商(Auto)", true, speedText(declaredMax));
+                } else if (dSpeed == 0) {
+                    addCheck(checks, reasons, "网口速率", "未采集到速率", false, speedText(declaredMax));
+                } else {
+                    addCheck(checks, reasons, "网口速率", speedText(dSpeed), dSpeed >= declaredMax,
+                            speedText(declaredMax));
+                }
+            }
         }
         String wifiSpec = str(declared.get("wifiSpec"));
         if (wifiSpec != null && !wifiSpec.isBlank()) {
@@ -283,7 +327,14 @@ public class CapabilityDetector {
             }
         }
 
-        addProbe(probes, "lanPortCount", findProbePath(data, LAN_IF_TR098, root), String.valueOf(dLan));
+        // 探测路径：优先本数据模型根下的实例，本根没有时用另一根兜底（TR-098/TR-181 模板混采场景）
+        String lanProbePath = findProbePath(data,
+                BusinessPaths.isTr181(root) ? LAN_IF_TR181 : LAN_IF_TR098, root);
+        if (lanProbePath == null) {
+            lanProbePath = findProbePath(data,
+                    BusinessPaths.isTr181(root) ? LAN_IF_TR098 : LAN_IF_TR181, root);
+        }
+        addProbe(probes, "lanPortCount", lanProbePath, String.valueOf(dLan));
         addProbe(probes, "lanSpeedMbps", findNamed(data, "MaxBitRate"), String.valueOf(dSpeed));
         addProbe(probes, "wifiBands", findNamed(data,
                 "OperatingFrequencyBand", "RFBand", "OperatingStandards", "Standard",
@@ -355,25 +406,37 @@ public class CapabilityDetector {
         return null;
     }
 
-    /** WiFi 相关节点采样（诊断用） */
+    /** WiFi 相关节点采样（诊断用）：只采白名单叶子，避免把密码类叶子带出来 */
     private List<String> findWifiHintPaths(DeviceData data, int limit) {
         List<String> out = new ArrayList<>();
         List<String> raw = new ArrayList<>();
         for (String p : data.allPaths("")) {
-            if (p.endsWith(".") || !BusinessPaths.wifiHintPath(p)) {
+            if (p.endsWith(".") || !BusinessPaths.wifiHintPath(p)
+                    || com.PilotACS.cpe.store.CpeStore.isSecretLeaf(p)) {
                 continue;
             }
-            String lower = p.toLowerCase();
+            String lower = p.toLowerCase(java.util.Locale.ROOT);
             boolean noise = lower.contains("wmmparameter") || lower.contains("associateddevice")
                     || lower.contains("stats.") || lower.contains("blocked");
+            if (noise) {
+                continue;
+            }
+            int dot = lower.lastIndexOf('.');
+            String leafLower = dot < 0 ? lower : lower.substring(dot + 1);
+            boolean safeLeaf = SAFE_WIFI_HINT_LEAVES.contains(leafLower)
+                    || leafLower.endsWith("rfband") || leafLower.endsWith("frequencyband")
+                    || leafLower.endsWith("standard") || leafLower.endsWith("standards");
+            if (!safeLeaf) {
+                continue;
+            }
             String v = data.value(p);
-            if (!noise && v != null && !v.isBlank()) {
+            if (v != null && !v.isBlank()) {
                 v = v.trim();
                 out.add(p + " = " + (v.length() > 40 ? v.substring(0, 40) + "…" : v));
                 if (out.size() >= limit) {
                     return out;
                 }
-            } else if (!noise) {
+            } else {
                 raw.add(p + " = (无值)");
             }
         }

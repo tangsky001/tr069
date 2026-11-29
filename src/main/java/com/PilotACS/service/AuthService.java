@@ -57,7 +57,9 @@ public class AuthService {
         String ip = IpUtil.getClientIp(request);
         String userAgent = request.getHeader("User-Agent");
         ClientType source = ClientType.of(request.getHeader(AuthConstant.CLIENT_HEADER));
-        String failKey = LOGIN_FAIL_KEY + dto.getUsername();
+        // 失败计数键统一为小写去空格，避免大小写差异绕过锁定
+        String normUser = dto.getUsername() == null ? "" : dto.getUsername().trim().toLowerCase();
+        String failKey = LOGIN_FAIL_KEY + normUser;
         String fails = null;
         try {
             fails = redisTemplate.opsForValue().get(failKey);
@@ -74,15 +76,16 @@ public class AuthService {
             log(dto.getUsername(), ip, source, false, userAgent);
             throw new BusinessException("用户名或密码错误");
         }
-        if (user.getStatus() != null && user.getStatus() == 0) {
-            log(user.getUsername(), ip, source, false, userAgent);
-            throw new BusinessException("账号已禁用");
-        }
         boolean legacyHash = PasswordUtil.isLegacy(user.getPassword());
         if (!PasswordUtil.verify(dto.getPassword(), user.getSalt(), user.getPassword())) {
             countFail(failKey);
             log(user.getUsername(), ip, source, false, userAgent);
             throw new BusinessException("用户名或密码错误");
+        }
+        // 校验通过后才提示禁用，避免向未通过认证的请求泄露账号状态
+        if (user.getStatus() != null && user.getStatus() == 0) {
+            log(user.getUsername(), ip, source, false, userAgent);
+            throw new BusinessException("账号已禁用");
         }
         if (legacyHash) {
             try {
@@ -131,15 +134,23 @@ public class AuthService {
         if (token == null || token.isBlank()) {
             return;
         }
+        Claims claims;
         try {
-            Claims claims = jwtUtil.parse(token);
-            redisTemplate.delete(AuthConstant.TOKEN_KEY_PREFIX + claims.getId());
-            Logs.info(Logs.Module.AUTH, "退出登录",
-                    "用户", claims.getSubject(),
-                    "IP", IpUtil.getClientIp(request),
-                    "标识", ClientType.of(request.getHeader(AuthConstant.CLIENT_HEADER)).getLabel());
+            claims = jwtUtil.parse(token);
         } catch (Exception ignored) {
+            return;
         }
+        try {
+            redisTemplate.delete(AuthConstant.TOKEN_KEY_PREFIX + claims.getId());
+        } catch (Exception e) {
+            Logs.warn(Logs.Module.AUTH, "退出登录删除会话失败",
+                    "用户", claims.getSubject(), "原因", e.getMessage());
+            throw new BusinessException("注销失败，请稍后重试");
+        }
+        Logs.info(Logs.Module.AUTH, "退出登录",
+                "用户", claims.getSubject(),
+                "IP", IpUtil.getClientIp(request),
+                "标识", ClientType.of(request.getHeader(AuthConstant.CLIENT_HEADER)).getLabel());
     }
 
     /** 获取当前登录用户 */

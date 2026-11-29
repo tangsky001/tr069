@@ -28,6 +28,9 @@ public class RedisSessionLifecycle {
 
     /** CAS 下发 RUNNING */
     private static final RedisScript<Long> CAS_RUNNING = new DefaultRedisScript<>("""
+            if redis.call('EXISTS', KEYS[1]) == 0 then
+              return 0
+            end
             local st = redis.call('HGET', KEYS[1], 'rpcState')
             local tid = redis.call('HGET', KEYS[1], 'currentTaskId')
             if st == 'RUNNING' and tid ~= nil and tid ~= '' and tid ~= ARGV[1] then
@@ -42,6 +45,9 @@ public class RedisSessionLifecycle {
 
     /** CAS 回到 IDLE */
     private static final RedisScript<Long> CAS_IDLE = new DefaultRedisScript<>("""
+            if redis.call('EXISTS', KEYS[1]) == 0 then
+              return 0
+            end
             local tid = redis.call('HGET', KEYS[1], 'currentTaskId')
             if ARGV[1] ~= '' and tid ~= nil and tid ~= '' and tid ~= ARGV[1] then
               return 0
@@ -160,7 +166,8 @@ public class RedisSessionLifecycle {
             Boolean ok = template.hasKey(sessionKey(sn));
             return Boolean.TRUE.equals(ok);
         } catch (Exception e) {
-            return true;
+            Logs.warn(Logs.Module.CPE, "查询 Redis 会话存活状态异常", "sn", sn, "原因", e.getMessage());
+            return false;
         }
     }
 

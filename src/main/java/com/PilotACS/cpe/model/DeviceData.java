@@ -12,7 +12,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -21,9 +20,9 @@ public class DeviceData {
 
     private final Map<String, CpeParam> params = new ConcurrentHashMap<>();
     /** 本次会话有变更的路径 */
-    private final Set<String> dirty = new CopyOnWriteArraySet<>();
+    private final Set<String> dirty = ConcurrentHashMap.newKeySet();
     /** 本会话被删除的路径 */
-    private final Set<String> tombstones = new CopyOnWriteArraySet<>();
+    private final Set<String> tombstones = ConcurrentHashMap.newKeySet();
     /** 是否做过全树刷新 */
     private volatile boolean fullSync = false;
 
@@ -124,6 +123,10 @@ public class DeviceData {
 
     public void markFullSync() {
         this.fullSync = true;
+    }
+
+    public void clearFullSync() {
+        this.fullSync = false;
     }
 
     /** 对象前缀下的实例数 */

@@ -7,6 +7,7 @@
 package com.PilotACS.cpe.store;
 
 import com.PilotACS.cpe.model.CpeParam;
+import com.PilotACS.cpe.redis.DeviceInfoCache;
 import com.PilotACS.cpe.redis.ParamTreeCache;
 import com.PilotACS.cpe.rpc.TaskPlanner;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -35,15 +36,18 @@ public class CpeStore {
     /** SQLite 事务（整树重写用） */
     private final TransactionTemplate cpeTxTemplate;
     private final ParamTreeCache paramTreeCache;
+    private final DeviceInfoCache deviceInfoCache;
 
     public CpeStore(@Qualifier("jdbcTemplate") JdbcTemplate jdbcTemplate,
                     @Qualifier("cpeJdbcTemplate") JdbcTemplate cpeJdbcTemplate,
                     @Qualifier("cpeTxTemplate") TransactionTemplate cpeTxTemplate,
-                    ParamTreeCache paramTreeCache) {
+                    ParamTreeCache paramTreeCache,
+                    DeviceInfoCache deviceInfoCache) {
         this.jdbcTemplate = jdbcTemplate;
         this.cpeJdbcTemplate = cpeJdbcTemplate;
         this.cpeTxTemplate = cpeTxTemplate;
         this.paramTreeCache = paramTreeCache;
+        this.deviceInfoCache = deviceInfoCache;
     }
 
     /** Inform 时一次性刷新设备台账 */
@@ -59,12 +63,17 @@ public class CpeStore {
         Object cwmpVersion = row.get("cwmp_version");
         Object rootNode = row.get("root_node");
         Object lastInform = row.get("last_inform_ms");
-        jdbcTemplate.update("""
+                jdbcTemplate.update("""
                 INSERT INTO cpe_device (sn, oui, manufacturer, product_class, hardware_version, software_version,
                                         connection_request_url, cwmp_version, root_node, status, last_inform_ms,
                                         created_at, updated_at)
                 VALUES (?,?,?,?,?,?,?,?,?,'online',?,?,?)
                 ON DUPLICATE KEY UPDATE
+                    -- 型号/版本变了说明旧模板绑定失效：model_id 置空，等待重新适配
+                    model_id = CASE
+                        WHEN (? IS NOT NULL AND product_class IS NOT NULL AND LOWER(product_class) <> LOWER(?))
+                          OR (? IS NOT NULL AND software_version IS NOT NULL AND LOWER(software_version) <> LOWER(?))
+                        THEN NULL ELSE model_id END,
                     -- COALESCE 防清空：Inform 报文缺字段时不把台账已有值抹成 NULL
                     oui = COALESCE(?, oui), manufacturer = COALESCE(?, manufacturer),
                     product_class = COALESCE(?, product_class), hardware_version = COALESCE(?, hardware_version),
@@ -76,6 +85,7 @@ public class CpeStore {
                 """,
                 sn, oui, manufacturer, productClass, hw, sw, crUrl, cwmpVersion, rootNode,
                 lastInform, now, now,
+                productClass, productClass, sw, sw,
                 oui, manufacturer, productClass, hw, sw, crUrl, cwmpVersion, rootNode, lastInform, now);
     }
 
@@ -97,7 +107,12 @@ public class CpeStore {
     }
 
     public Map<String, Object> findDevice(String sn) {
-        return jdbcTemplate.queryForMap("SELECT * FROM cpe_device WHERE sn = ?", sn);
+        if (sn == null || sn.isBlank()) {
+            return null;
+        }
+        List<Map<String, Object>> list = jdbcTemplate.queryForList(
+                "SELECT * FROM cpe_device WHERE sn = ? LIMIT 1", sn);
+        return list.isEmpty() ? null : list.get(0);
     }
 
     /** MAC/LOID 参数值反查设备 SN */
@@ -121,6 +136,27 @@ public class CpeStore {
         return n != null && n > 0;
     }
 
+    /** 按 SN 批量取整行台账 */
+    public Map<String, Map<String, Object>> findDevicesBatch(java.util.Collection<String> sns) {
+        Map<String, Map<String, Object>> out = new LinkedHashMap<>();
+        if (sns == null || sns.isEmpty()) {
+            return out;
+        }
+        List<String> list = new ArrayList<>(new java.util.LinkedHashSet<>(sns));
+        StringBuilder in = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            in.append(i == 0 ? "?" : ",?");
+        }
+        for (Map<String, Object> row : jdbcTemplate.queryForList(
+                "SELECT * FROM cpe_device WHERE sn IN (" + in + ")", list.toArray())) {
+            Object sn = row.get("sn");
+            if (sn != null) {
+                out.put(String.valueOf(sn), row);
+            }
+        }
+        return out;
+    }
+
     /** 设备分页 */
     public List<Map<String, Object>> pageDevices(String where, Object[] args, String orderBy, int offset, int size) {
         String sql = "SELECT * FROM cpe_device " + where
@@ -142,11 +178,60 @@ public class CpeStore {
     }
 
     public Map<String, Integer> deviceStat() {
+        return deviceStat(null);
+    }
+
+    /** 带可见性过滤的统计（hiddenSns 为当前用户不可见的 SN 集合） */
+    public Map<String, Integer> deviceStat(Set<String> hiddenSns) {
+        StringBuilder extra = new StringBuilder();
+        List<String> args = new ArrayList<>();
+        if (hiddenSns != null && !hiddenSns.isEmpty()) {
+            extra.append("sn NOT IN (");
+            int idx = 0;
+            for (String s : hiddenSns) {
+                if (idx++ > 0) {
+                    extra.append(',');
+                }
+                extra.append('?');
+                args.add(s);
+            }
+            extra.append(')');
+        }
+        Object[] argArr = args.isEmpty() ? null : args.toArray();
+        String whereAll = extra.isEmpty() ? "" : " WHERE " + extra;
+        String whereOnline = extra.isEmpty() ? " WHERE status = 'online'"
+                : " WHERE status = 'online' AND " + extra;
+        String whereOffline = extra.isEmpty() ? " WHERE status <> 'online'"
+                : " WHERE status <> 'online' AND " + extra;
         Map<String, Integer> out = new LinkedHashMap<>();
-        out.put("total", countDevices("", null));
-        out.put("online", countDevices(" WHERE status = 'online'", null));
-        out.put("offline", countDevices(" WHERE status <> 'online'", null));
+        out.put("total", countDevices(whereAll, argArr));
+        out.put("online", countDevices(whereOnline, argArr));
+        out.put("offline", countDevices(whereOffline, argArr));
         return out;
+    }
+
+    /** 有有效收光功率数据的 SN 集合（列表页"有收光/无收光"筛选用） */
+    public Set<String> findSnsWithOpticalData() {
+        Map<String, Map<String, String>> bySn = new LinkedHashMap<>();
+        cpeJdbcTemplate.query("""
+                SELECT device_sn, path, value FROM cpe_device_param
+                WHERE value IS NOT NULL AND value <> ''
+                  AND (LOWER(path) LIKE '%rxpower' OR path LIKE '%SignalLevel')
+                """, rs -> {
+            bySn.computeIfAbsent(rs.getString(1), k -> new LinkedHashMap<>())
+                    .putIfAbsent(rs.getString(2), rs.getString(3));
+        });
+        Set<String> valid = new java.util.LinkedHashSet<>();
+        for (Map.Entry<String, Map<String, String>> e : bySn.entrySet()) {
+            Map.Entry<String, String> picked =
+                    com.PilotACS.cpe.service.BusinessSnapshotService.pickRxPowerEntry(e.getValue());
+            if (picked == null || com.PilotACS.cpe.service.BusinessSnapshotService
+                    .formatRxPowerText(picked.getKey(), picked.getValue()) == null) {
+                continue;
+            }
+            valid.add(e.getKey());
+        }
+        return valid;
     }
 
     public List<Map<String, Object>> onlineDevices() {
@@ -179,6 +264,7 @@ public class CpeStore {
         args.add(System.currentTimeMillis());
         args.add(sn);
         jdbcTemplate.update("UPDATE cpe_device SET " + set + " WHERE sn = ?", args.toArray());
+        deviceInfoCache.evict(sn);
     }
 
     /** 保存业务快照（整份 JSON 覆盖） */
@@ -195,6 +281,25 @@ public class CpeStore {
         return list.isEmpty() ? null : list.get(0);
     }
 
+    /** 按 SN 批量取业务快照 JSON */
+    public Map<String, String> findSnapshotsBatch(java.util.Collection<String> sns) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (sns == null || sns.isEmpty()) {
+            return out;
+        }
+        List<String> list = new ArrayList<>(new java.util.LinkedHashSet<>(sns));
+        StringBuilder in = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            in.append(i == 0 ? "?" : ",?");
+        }
+        jdbcTemplate.query(
+                "SELECT sn, snapshot_json FROM cpe_device_snapshot WHERE sn IN (" + in + ")",
+                rs -> {
+                    out.put(rs.getString(1), rs.getString(2));
+                }, list.toArray());
+        return out;
+    }
+
     /** 初始化下发是否已完成 */
     public boolean isInitProvisioned(String sn) {
         Integer n = jdbcTemplate.queryForObject(
@@ -207,6 +312,32 @@ public class CpeStore {
         jdbcTemplate.update(
                 "UPDATE cpe_device SET init_provisioned = 1, init_provisioned_at = ?, updated_at = ? WHERE sn = ?",
                 System.currentTimeMillis(), System.currentTimeMillis(), sn);
+    }
+
+    /** 初始化下发是否已完成且配置摘要一致（sig 为空时退化为只看标记位） */
+    public boolean isInitProvisioned(String sn, String expectedSig) {
+        if (expectedSig == null || expectedSig.isBlank()) {
+            return isInitProvisioned(sn);
+        }
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT init_provisioned, init_provisioned_sig FROM cpe_device WHERE sn = ? LIMIT 1", sn);
+        if (rows.isEmpty()) {
+            return false;
+        }
+        Object flag = rows.get(0).get("init_provisioned");
+        if (!(flag instanceof Number n) || n.intValue() != 1) {
+            return false;
+        }
+        return expectedSig.equals(rows.get(0).get("init_provisioned_sig"));
+    }
+
+    /** 标记初始化下发完成并记录配置摘要；sig 为空保留原摘要 */
+    public void markInitProvisioned(String sn, String sig) {
+        long now = System.currentTimeMillis();
+        jdbcTemplate.update(
+                "UPDATE cpe_device SET init_provisioned = 1, init_provisioned_at = ?, "
+                        + "init_provisioned_sig = COALESCE(?, init_provisioned_sig), updated_at = ? WHERE sn = ?",
+                now, sig, now, sn);
     }
 
     /** 恢复出厂后重置初始化标记 */
@@ -342,6 +473,35 @@ public class CpeStore {
         return out;
     }
 
+    /** 台账页派生字段参数批量版（分批 IN 查询，列表页避免逐设备查库） */
+    public Map<String, Map<String, String>> loadBizParamsBatch(java.util.Collection<String> sns) {
+        Map<String, Map<String, String>> out = new LinkedHashMap<>();
+        if (sns == null || sns.isEmpty()) {
+            return out;
+        }
+        List<String> unique = new ArrayList<>(new java.util.LinkedHashSet<>(sns));
+        for (int start = 0; start < unique.size(); start += 200) {
+            List<String> chunk = unique.subList(start, Math.min(start + 200, unique.size()));
+            StringBuilder placeholders = new StringBuilder();
+            for (int i = 0; i < chunk.size(); i++) {
+                placeholders.append(i == 0 ? "?" : ",?");
+            }
+            String sql = "SELECT device_sn, path, value FROM cpe_device_param"
+                    + " WHERE device_sn IN (" + placeholders + ")"
+                    + " AND value IS NOT NULL AND value <> '' AND ("
+                    + " path LIKE '%MACAddress' OR path LIKE '%ExternalIPAddress'"
+                    + " OR path LIKE '%UpTime' OR path LIKE '%.Mode'"
+                    + " OR LOWER(path) LIKE '%rxpower' OR path LIKE '%SignalLevel')";
+            cpeJdbcTemplate.query(sql,
+                    rs -> {
+                        out.computeIfAbsent(rs.getString(1), k -> new LinkedHashMap<>())
+                                .putIfAbsent(rs.getString(2), rs.getString(3));
+                    },
+                    chunk.toArray());
+        }
+        return out;
+    }
+
     /** 保存机型模板（冲突时整树覆盖） */
     public long saveModel(String brand, String model, String version, String isp, String ispVersion,
                           String rootNode, String capabilityJson, String sourceSn, Map<String, CpeParam> params) {
@@ -458,13 +618,67 @@ public class CpeStore {
     }
 
     public void updateTask(long id, String status, String faultCode, String faultString, String resultContent) {
+        // fault_code/fault_string 截断防超列宽；超长 fault_string 转存 fullFault 不丢信息；
+        // result_content 用 COALESCE：中途进度更新（result 传 null）不覆盖已写的结果
+        String safeCode = faultCode != null && faultCode.length() > 16 ? faultCode.substring(0, 16) : faultCode;
+        Object safeFault = faultString;
+        String effectiveResult = resultContent;
+        if (faultString != null && faultString.length() > 250) {
+            safeFault = faultString.substring(0, 247) + "...";
+            if (effectiveResult == null) {
+                effectiveResult = toJson(Map.of("fullFault", faultString));
+            }
+        }
+        long now = System.currentTimeMillis();
         jdbcTemplate.update("""
-                UPDATE cpe_task SET status=?, fault_code=?, fault_string=?, result_content=?,
+                UPDATE cpe_task SET status=?, fault_code=?, fault_string=?,
+                    result_content = COALESCE(?, result_content),
                     started_at = COALESCE(started_at, CASE WHEN ?='running' THEN ? END),
                     finished_at = CASE WHEN ? IN ('success','fail') THEN ? ELSE finished_at END
                 WHERE id = ?
-                """, status, faultCode, faultString, resultContent, status, System.currentTimeMillis(),
-                status, System.currentTimeMillis(), id);
+                """, status, safeCode, safeFault, effectiveResult, status, now,
+                status, now, id);
+    }
+
+    /**
+     * TransferComplete 结算 Download 任务：限定 sn + type=Download + running 三重匹配，
+     * 防止迟到的 TC 回执把别的任务误结算；返回是否匹配到（未匹配由调用方告警）。
+     */
+    public boolean completeDownloadTask(String sn, long taskId, String status, String faultCode,
+                                        String faultString, String resultContent) {
+        String safeCode = faultCode != null && faultCode.length() > 16 ? faultCode.substring(0, 16) : faultCode;
+        String safeFault = faultString != null && faultString.length() > 250
+                ? faultString.substring(0, 247) + "..." : faultString;
+        int n = jdbcTemplate.update("""
+                UPDATE cpe_task SET status=?, fault_code=?, fault_string=?,
+                    result_content = COALESCE(?, result_content),
+                    finished_at = ?
+                WHERE id = ? AND sn = ? AND type = 'Download' AND status = 'running'
+                """, status, safeCode, safeFault, resultContent,
+                System.currentTimeMillis(), taskId, sn);
+        return n > 0;
+    }
+
+    /** 清理已终态的系统内部任务（防 cpe_task 无限膨胀），返回删除条数 */
+    public int cleanupOldSystemTasks(long olderThanMs) {
+        long cutoff = System.currentTimeMillis() - olderThanMs;
+        List<Long> ids = jdbcTemplate.queryForList("""
+                SELECT id FROM cpe_task
+                WHERE created_by IN ('system-biz-refresh', 'system-isp-detect', 'system-init',
+                                     'wan-preflight', 'verify', 'locate')
+                  AND status IN ('success', 'fail')
+                  AND COALESCE(finished_at, created_at) < ?
+                ORDER BY id ASC
+                LIMIT 1000
+                """, Long.class, cutoff);
+        if (ids.isEmpty()) {
+            return 0;
+        }
+        StringBuilder placeholders = new StringBuilder();
+        for (int i = 0; i < ids.size(); i++) {
+            placeholders.append(i == 0 ? "?" : ",?");
+        }
+        return jdbcTemplate.update("DELETE FROM cpe_task WHERE id IN (" + placeholders + ")", ids.toArray());
     }
 
     public List<Map<String, Object>> loadQueuedTasks(String sn) {
@@ -518,6 +732,48 @@ public class CpeStore {
         Integer n = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM cpe_task WHERE sn = ? AND status IN ('queued','running')", Integer.class, sn);
         return n == null ? 0 : n;
+    }
+
+    /** 多设备在队/在跑任务数（在线列表批量展示用） */
+    public Map<String, Integer> countQueuedBySn(java.util.Collection<String> sns) {
+        Map<String, Integer> out = new java.util.HashMap<>();
+        if (sns == null || sns.isEmpty()) {
+            return out;
+        }
+        List<String> unique = new ArrayList<>(new java.util.LinkedHashSet<>(sns));
+        StringBuilder in = new StringBuilder();
+        for (int i = 0; i < unique.size(); i++) {
+            in.append(i == 0 ? "?" : ",?");
+        }
+        jdbcTemplate.query(
+                "SELECT sn, COUNT(*) FROM cpe_task WHERE sn IN (" + in + ")"
+                        + " AND status IN ('queued','running') GROUP BY sn",
+                rs -> {
+                    out.put(rs.getString(1), rs.getInt(2));
+                }, unique.toArray());
+        return out;
+    }
+
+    /** 撤销还在排队的任务（只动 queued 状态，running 的不动） */
+    public boolean cancelQueuedTask(long id, String reason) {
+        String safeReason = reason != null && reason.length() > 250 ? reason.substring(0, 247) + "..." : reason;
+        int n = jdbcTemplate.update("""
+                UPDATE cpe_task SET status='fail', fault_code='cancel', fault_string=?, finished_at=?
+                WHERE id = ? AND status = 'queued'
+                """, safeReason, System.currentTimeMillis(), id);
+        return n > 0;
+    }
+
+    /** 撤销某设备某类型全部排队任务（保存模板后清残留 AdaptProbe 用），返回撤销条数 */
+    public int cancelQueuedTasksByType(String sn, String type, String reason) {
+        if (sn == null || sn.isBlank() || type == null || type.isBlank()) {
+            return 0;
+        }
+        String safeReason = reason != null && reason.length() > 250 ? reason.substring(0, 247) + "..." : reason;
+        return jdbcTemplate.update("""
+                UPDATE cpe_task SET status='fail', fault_code='cancel', fault_string=?, finished_at=?
+                WHERE sn = ? AND type = ? AND status = 'queued'
+                """, safeReason, System.currentTimeMillis(), sn, type);
     }
 
     /** 某设备某类型在队/在跑的任务数 */
@@ -600,6 +856,31 @@ public class CpeStore {
         }
         params.put("resume", true);
         jdbcTemplate.update("UPDATE cpe_task SET params_json=? WHERE id=?", toJson(params), id);
+    }
+
+    /** 机型键：型号 + "_" + 版本（缺哪个就只用另一个） */
+    public static String buildModelKey(String model, String version) {
+        String m = model == null ? "" : model.trim();
+        String v = version == null ? "" : version.trim();
+        if (m.isEmpty()) {
+            return v;
+        }
+        return v.isEmpty() ? m : m + "_" + v;
+    }
+
+    /**
+     * 是否密码类叶子路径（展示层脱敏/落库过滤用）：
+     * password / presharedkey / keypassphrase / wepkey / passphrase / secret / pincode / sharedkey。
+     */
+    public static boolean isSecretLeaf(String path) {
+        if (path == null || path.isBlank()) {
+            return false;
+        }
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("password") || lower.contains("presharedkey")
+                || lower.contains("keypassphrase") || lower.contains("wepkey")
+                || lower.contains("passphrase") || lower.contains("secret")
+                || lower.contains("pincode") || lower.contains("sharedkey");
     }
 
     private String toJson(Object o) {

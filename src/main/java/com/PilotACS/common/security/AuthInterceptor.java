@@ -29,6 +29,7 @@ public class AuthInterceptor implements HandlerInterceptor {
     private final JwtUtil jwtUtil;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
+    private final SessionRevocationService sessionRevocationService;
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
@@ -54,9 +55,14 @@ public class AuthInterceptor implements HandlerInterceptor {
             return false;
         }
         LoginUser user = objectMapper.readValue(json, LoginUser.class);
+        if (sessionRevocationService.isRevoked(user.getUserId(), jti)) {
+            reject(response, Result.UNAUTHORIZED, "登录已失效，请重新登录");
+            return false;
+        }
         Long ttl = redisTemplate.getExpire(AuthConstant.TOKEN_KEY_PREFIX + jti);
         long renewSeconds = jwtUtil.getExpireHours() * 3600;
-        if (ttl == null || ttl < 0 || ttl < renewSeconds) {
+        // 剩余有效期不足一半时才滑动续期，避免每个请求都写 Redis
+        if (ttl != null && ttl > 0 && ttl < renewSeconds / 2) {
             redisTemplate.expire(AuthConstant.TOKEN_KEY_PREFIX + jti, Duration.ofHours(jwtUtil.getExpireHours()));
         }
         RequiresPermission rp = hm.getMethodAnnotation(RequiresPermission.class);

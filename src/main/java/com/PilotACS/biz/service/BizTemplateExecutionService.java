@@ -1,5 +1,6 @@
 package com.PilotACS.biz.service;
 
+import com.PilotACS.common.log.Logs;
 import com.PilotACS.biz.entity.BizTemplate;
 import com.PilotACS.biz.entity.BizTemplateExecution;
 import com.PilotACS.biz.entity.BizTemplateItem;
@@ -8,10 +9,13 @@ import com.PilotACS.biz.mapper.BizTemplateMapper;
 import com.PilotACS.cpe.store.CpeStore;
 import com.PilotACS.common.exception.BusinessException;
 import com.PilotACS.template.exec.IntentDeliveryService;
+import com.PilotACS.worklist.service.WorklistVariables;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -19,15 +23,21 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** 业务模板整包下发执行器 */
-@Slf4j
 @Service
 @RequiredArgsConstructor
 public class BizTemplateExecutionService {
+
+    /** 多 WAN 成员时禁止用 "*" 通配覆盖的敏感字段（误配会同时串改多条 WAN 连接） */
+    private static final Set<String> WAN_SENSITIVE_WILDCARD_KEYS = Set.of("vlan_id", "service_list",
+            "username", "password", "external_ip", "subnet_mask", "default_gateway", "bind_ports", "bridge_type");
 
     private final BizTemplateMapper templateMapper;
     private final BizTemplateExecutionMapper executionMapper;
@@ -41,11 +51,31 @@ public class BizTemplateExecutionService {
     /** 下发执行线程池：多设备并行（同设备由 IntentDeliveryService per-SN 锁串行），大小 acs.cpe.delivery-threads */
     private ExecutorService executor;
 
+    /** 同一 SN 同时只允许一个整包执行：占位值 -1 表示已排队尚未落库 */
+    private final ConcurrentHashMap<String, Long> runningBySn = new ConcurrentHashMap<>();
+
     @jakarta.annotation.PostConstruct
     void initExecutor() {
         // 固定池大小限制"同时下发台数"（超出排队），worker 用虚拟线程承载
         executor = Executors.newFixedThreadPool(Math.max(1, props.getDeliveryThreads()),
                 Thread.ofVirtual().name("biz-delivery-", 0).factory());
+    }
+
+    /** 启动恢复：服务重启导致执行线程消失，遗留的 running 记录永远不会再更新，统一标记为失败 */
+    @EventListener(ApplicationReadyEvent.class)
+    public void recoverStaleRunningOnStartup() {
+        try {
+            int n = executionMapper.update(null, new LambdaUpdateWrapper<BizTemplateExecution>()
+                    .eq(BizTemplateExecution::getStatus, "running")
+                    .set(BizTemplateExecution::getStatus, "fail")
+                    .set(BizTemplateExecution::getErrorMessage, "服务重启中断，未自动重放，请确认设备状态后重新下发")
+                    .set(BizTemplateExecution::getFinishedAt, LocalDateTime.now()));
+            if (n > 0) {
+                Logs.warn(Logs.Module.BIZ, "启动恢复：已将 {} 条遗留运行中整包记录标记为失败", n);
+            }
+        } catch (Exception e) {
+            Logs.warn(Logs.Module.BIZ, "启动恢复整包执行状态失败: {}", e.getMessage());
+        }
     }
 
     /**
@@ -71,24 +101,69 @@ public class BizTemplateExecutionService {
             throw new BusinessException("模板校验未通过：" + String.join("；", problems));
         }
 
-        BizTemplateExecution exec = new BizTemplateExecution();
-        exec.setTemplateId(templateId);
-        exec.setTemplateName(template.getName());
-        exec.setSn(sn);
-        exec.setStatus("running");
-        exec.setUsername(username);
-        exec.setTotalCount(items.size());
-        exec.setFinishedCount(0);
-        exec.setSuccessCount(0);
-        exec.setFailCount(0);
-        exec.setResult("[]");
-        executionMapper.insert(exec);
-        Long execId = exec.getId();
+        // 整包包含多条 WAN 成员时，禁止 "*" 通配覆盖 WAN 敏感字段（vlan/账号/静态IP 等），防止一次误配串改多条 WAN
+        Map<String, String> wildcardParams = itemParams == null ? null : itemParams.get("*");
+        if (wildcardParams != null && !wildcardParams.isEmpty()) {
+            long wanCount = 0;
+            for (BizTemplateItem it : items) {
+                Long k = parseKey(it.getTemplateKey());
+                Map<String, Object> c = k == null ? null : templateResolver.findView(k);
+                if (c != null && String.valueOf(c.get("category")).toUpperCase(Locale.ROOT).startsWith("WAN_")) {
+                    wanCount++;
+                }
+            }
+            if (wanCount > 1) {
+                for (Map.Entry<String, String> e : wildcardParams.entrySet()) {
+                    if (e.getKey() == null || e.getValue() == null || e.getValue().isBlank()) {
+                        continue;
+                    }
+                    if (WAN_SENSITIVE_WILDCARD_KEYS.contains(e.getKey().trim().toLowerCase(Locale.ROOT))) {
+                        throw new BusinessException(400, "整包包含多条 WAN 成员，禁止使用通配符 * 覆盖字段 "
+                                + e.getKey() + "，请按成员模板 ID 分别传入");
+                    }
+                }
+            }
+        }
 
-        boolean continueOnError = template.getContinueOnError() != null && template.getContinueOnError();
-        Map<String, Map<String, String>> overrides = itemParams == null ? new HashMap<>() : itemParams;
-        executor.submit(() -> run(execId, sn, items, overrides, roomNo, username, continueOnError));
-        return execId;
+        // 同一 SN 同时只允许一个整包执行，防止并发下发互相踩踏
+        if (runningBySn.putIfAbsent(sn, -1L) != null) {
+            throw new BusinessException("设备 " + sn + " 已有整包下发正在执行，请等待完成后再试");
+        }
+        Long execId = null;
+        try {
+            // 下发前先同步房间号到设备台账（尽力而为，失败不影响下发）
+            if (roomNo != null && !roomNo.isBlank()) {
+                try {
+                    store.updateDeviceColumns(sn, Map.of("room_no", roomNo.trim()));
+                } catch (Exception e) {
+                    Logs.debug(Logs.Module.BIZ, "预同步设备房间号跳过 sn={}: {}", sn, e.getMessage());
+                }
+            }
+            BizTemplateExecution exec = new BizTemplateExecution();
+            exec.setTemplateId(templateId);
+            exec.setTemplateName(template.getName());
+            exec.setSn(sn);
+            exec.setStatus("running");
+            exec.setUsername(username);
+            exec.setTotalCount(items.size());
+            exec.setFinishedCount(0);
+            exec.setSuccessCount(0);
+            exec.setFailCount(0);
+            exec.setResult("[]");
+            executionMapper.insert(exec);
+            execId = exec.getId();
+            runningBySn.put(sn, execId);
+
+            boolean continueOnError = template.getContinueOnError() != null && template.getContinueOnError();
+            Map<String, Map<String, String>> overrides = itemParams == null ? new HashMap<>() : itemParams;
+            Long finalExecId = execId;
+            executor.submit(() -> run(finalExecId, sn, items, overrides, roomNo, username, continueOnError));
+            return execId;
+        } catch (RuntimeException e) {
+            // 落库/提交失败要释放 SN 占位，否则该设备永远无法再下发
+            runningBySn.remove(sn);
+            throw e;
+        }
     }
 
     /** 后台串行执行整包，逐成员写入执行记录 */
@@ -99,11 +174,29 @@ public class BizTemplateExecutionService {
         int success = 0;
         int fail = 0;
         boolean aborted = false;
+        // 已下发过一条 WAN 成员（用于后续 WAN 成员强制增量，避免重复建连）
+        boolean seenWan = false;
+        // 请求未带房间号时回填设备台账房间号；备注（%desc%）取设备台账
+        String effectiveRoom = roomNo;
+        String effectiveDesc = null;
         try {
-            for (BizTemplateItem item : items) {
+            Map<String, Object> dev = store.findDevice(sn);
+            if (dev != null) {
+                if (effectiveRoom == null || effectiveRoom.isBlank()) {
+                    effectiveRoom = dev.get("room_no") == null ? null : String.valueOf(dev.get("room_no"));
+                }
+                effectiveDesc = dev.get("remark") == null ? null : String.valueOf(dev.get("remark"));
+            }
+        } catch (Exception ignored) {
+            // 台账读取失败不影响下发
+        }
+        try {
+            for (int idx = 0; idx < items.size(); idx++) {
+                BizTemplateItem item = items.get(idx);
                 Long key = parseKey(item.getTemplateKey());
                 Map<String, Object> cfg = key == null ? null : templateResolver.findView(key);
                 String category = cfg == null ? "" : String.valueOf(cfg.get("category"));
+                boolean isWan = category.toUpperCase(Locale.ROOT).startsWith("WAN_");
 
                 BizTemplateExecution exec = executionMapper.selectById(execId);
                 if (exec != null) {
@@ -112,6 +205,7 @@ public class BizTemplateExecutionService {
                 }
 
                 Map<String, Object> row = new LinkedHashMap<>();
+                row.put("index", idx);
                 row.put("templateKey", item.getTemplateKey());
                 row.put("name", cfg == null ? "(模板已删除)" : cfg.get("name"));
                 row.put("category", category);
@@ -129,34 +223,37 @@ public class BizTemplateExecutionService {
                     continue;
                 }
 
+                // 覆盖顺序：成员保存的入参覆盖 → 工单 "*" 通配 → 工单成员级覆盖；
+                // 键按模板类型字段清单归一（大小写兼容），空值不覆盖
                 Map<String, Object> fields = new LinkedHashMap<>(templateResolver.fieldsOf(key));
-                // 工单变量覆盖：先应用 "*" 通配（应用到所有成员），再应用成员级覆盖；空值不覆盖
+                Map<String, String> allowedKeys = BizTemplateService.canonicalFieldKeys(category);
+                applyNormalizedParams(fields, parseItemParams(item.getParams()), allowedKeys, false);
                 Map<String, String> wildcard = overrides.get("*");
                 if (wildcard != null) {
-                    wildcard.forEach((k, v) -> {
-                        if (v != null && !v.isBlank()) {
-                            fields.put(k, v);
-                        }
-                    });
+                    // 通配来自工单通用变量，清单外的键直接丢弃，防止脏字段污染意图
+                    applyNormalizedStrings(fields, wildcard, allowedKeys, true);
                 }
                 Map<String, String> override = overrides.get(item.getTemplateKey());
                 if (override != null) {
-                    override.forEach((k, v) -> {
-                        if (v != null && !v.isBlank()) {
-                            fields.put(k, v);
-                        }
-                    });
+                    applyNormalizedStrings(fields, override, allowedKeys, false);
                 }
-                // 变量占位符解析（%room% 等），原先整包链路不解析、占位符原样下发
+                // 变量占位符解析（%room%/%desc%），房间号与备注取设备台账回填值；
+                // 按字段键走敏感字段判定，密码类字段的默认占位符跳过未识别校验
+                String rRoom = effectiveRoom;
+                String rDesc = effectiveDesc;
                 fields.replaceAll((k, v) -> v instanceof String s
-                        ? com.PilotACS.worklist.service.WorklistVariables.resolve(s, roomNo, null) : v);
-                boolean incremental = templateResolver.incrementalOf(key);
+                        ? WorklistVariables.resolveField(k, s, rRoom, rDesc) : v);
+                // 多条 WAN 成员：第二条起强制增量下发，避免重复建立 WAN 连接
+                boolean incremental = templateResolver.incrementalOf(key) || (isWan && seenWan);
+                if (isWan) {
+                    seenWan = true;
+                }
 
                 Map<String, Object> result = intentDeliveryService.deliver(sn, category, fields,
                         incremental, username);
                 boolean ok = Boolean.TRUE.equals(result.get("success"));
-                log.info("[下发] 整包成员 execId={} sn={} 模板={}({}) 结果={}{}",
-                        execId, sn, row.get("name"), category, ok ? "成功" : "失败",
+                Logs.info(Logs.Module.BIZ, "[下发] 整包成员 execId={} sn={} 模板={}({}) 增量={} 结果={}{}",
+                        execId, sn, row.get("name"), category, incremental, ok ? "成功" : "失败",
                         ok ? "" : "，原因=" + result.get("error"));
                 row.put("status", ok ? "success" : "fail");
                 row.put("message", ok ? "下发成功" : String.valueOf(result.get("error")));
@@ -174,7 +271,7 @@ public class BizTemplateExecutionService {
                     if (fatal) {
                         aborted = true;
                     } else {
-                        log.warn("[下发] 非基础成员失败，继续后续成员 execId={} sn={} 模板={}({}) 原因={}",
+                        Logs.warn(Logs.Module.BIZ, "[下发] 非基础成员失败，继续后续成员 execId={} sn={} 模板={}({}) 原因={}",
                                 execId, sn, row.get("name"), category, result.get("error"));
                     }
                 }
@@ -184,19 +281,93 @@ public class BizTemplateExecutionService {
                     try {
                         store.updateDeviceColumns(sn, Map.of("room_no", roomNo));
                     } catch (Exception e) {
-                        log.warn("房间号同步失败 sn={}: {}", sn, e.getMessage());
+                        Logs.warn(Logs.Module.BIZ, "房间号同步失败 sn={}: {}", sn, e.getMessage());
                     }
                 }
             }
         } catch (Exception e) {
-            log.error("业务模板整包下发异常 execId={}", execId, e);
+            Logs.error(Logs.Module.BIZ, "业务模板整包下发异常 execId={}", execId, e);
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("status", "fail");
             row.put("message", "执行异常: " + e.getMessage());
             results.add(row);
             fail++;
+        } finally {
+            // 无论成功失败都释放该 SN 的整包执行占位
+            runningBySn.remove(sn, execId);
+            runningBySn.remove(sn, -1L);
         }
         finish(execId, results, success, fail, aborted);
+    }
+
+    /** 解析成员保存的入参覆盖 JSON：丢弃空键/空值/空集合/空对象 */
+    private Map<String, Object> parseItemParams(String json) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (json == null || json.isBlank()) {
+            return out;
+        }
+        try {
+            Map<?, ?> parsed = objectMapper.readValue(json, Map.class);
+            if (parsed != null) {
+                for (Map.Entry<?, ?> e : parsed.entrySet()) {
+                    Object k = e.getKey();
+                    Object v = e.getValue();
+                    if (k == null || v == null) {
+                        continue;
+                    }
+                    if (v instanceof java.util.Collection<?> c && c.isEmpty()) {
+                        continue;
+                    }
+                    if (v instanceof Map<?, ?> m && m.isEmpty()) {
+                        continue;
+                    }
+                    if (!String.valueOf(v).isBlank()) {
+                        out.put(String.valueOf(k), v);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Logs.warn(Logs.Module.BIZ, "成员覆盖参数解析失败: {}", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 按 allowedKeys 归一化应用覆盖值（值为任意对象）；清单外键在 filterByAllowed 时丢弃 */
+    private static void applyNormalizedParams(Map<String, Object> target, Map<String, Object> source,
+                                              Map<String, String> allowedKeys, boolean filterByAllowed) {
+        if (source == null) {
+            return;
+        }
+        source.forEach((k, v) -> {
+            if (k == null || v == null) {
+                return;
+            }
+            String canonical = allowedKeys.get(k.trim().toLowerCase(Locale.ROOT));
+            if (canonical != null) {
+                target.put(canonical, v);
+            } else if (!filterByAllowed) {
+                target.put(k, v);
+            }
+        });
+    }
+
+    /** 按 allowedKeys 归一化应用覆盖值（值为字符串）；空串跳过，清单外键在 filterByAllowed 时丢弃 */
+    private static void applyNormalizedStrings(Map<String, Object> target, Map<String, String> source,
+                                               Map<String, String> allowedKeys, boolean filterByAllowed) {
+        if (source == null) {
+            return;
+        }
+        source.forEach((k, v) -> {
+            if (k == null || v == null || v.isBlank()) {
+                return;
+            }
+            String canonical = allowedKeys.get(k.trim().toLowerCase(Locale.ROOT));
+            if (canonical != null) {
+                target.put(canonical, v);
+            } else if (!filterByAllowed) {
+                target.put(k, v);
+            }
+        });
     }
 
     /** 增量保存执行进度 */
@@ -234,7 +405,7 @@ public class BizTemplateExecutionService {
             exec.setErrorMessage("存在失败成员，后续已跳过");
         }
         executionMapper.updateById(exec);
-        log.info("业务模板整包下发完成 execId={} status={} success={} fail={}", execId, status, success, fail);
+        Logs.info(Logs.Module.BIZ, "业务模板整包下发完成 execId={} status={} success={} fail={}", execId, status, success, fail);
     }
 
     /** 执行记录列表 */

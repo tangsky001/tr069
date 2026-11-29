@@ -52,6 +52,14 @@ public class GroupSchemaInitializer implements InitializingBean {
             ) ENGINE = InnoDB COMMENT '分组成员归属关系'
             """;
 
+    private static final String CREATE_MIGRATION_SQL = """
+            CREATE TABLE IF NOT EXISTS `sys_schema_migration` (
+                `name`       VARCHAR(64) NOT NULL COMMENT '一次性迁移标记',
+                `applied_at` DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (`name`)
+            ) ENGINE = InnoDB COMMENT '一次性数据迁移记录'
+            """;
+
     private final JdbcTemplate jdbcTemplate;
 
     @Value("${acs.group.auto-create-table:true}")
@@ -68,10 +76,13 @@ public class GroupSchemaInitializer implements InitializingBean {
             return;
         }
         try {
+            jdbcTemplate.execute(CREATE_MIGRATION_SQL);
             for (String prefix : new String[]{"olt_", "onu_"}) {
                 jdbcTemplate.execute(String.format(CREATE_GROUP_SQL, prefix));
                 jdbcTemplate.execute(String.format(CREATE_MEMBER_SQL, prefix, "olt_".equals(prefix) ? "OLT" : "ONU"));
             }
+            addIndexIfMissing("olt_res_group_member", "idx_member_id",
+                    "ALTER TABLE `olt_res_group_member` ADD INDEX `idx_member_id` (`member_id`)");
             migrateFromLegacyTables();
             Logs.info(Logs.Module.SYSTEM, "分组表已就绪",
                     "表", "olt_res_group, olt_res_group_member, onu_res_group, onu_res_group_member");
@@ -81,36 +92,67 @@ public class GroupSchemaInitializer implements InitializingBean {
     }
 
 
-    private void migrateFromLegacyTables() {
-        if (tableExists("res_group") && !tableExistsWithData("olt_res_group")) {
-            jdbcTemplate.update("""
-                    INSERT INTO `olt_res_group`
-                        (`id`,`parent_id`,`parent_civil_code`,`civil_code`,`name`,`sort`,`remark`,`created_by`,`created_at`)
-                    SELECT `id`,`parent_id`,`parent_civil_code`,`civil_code`,`name`,`sort`,`remark`,`created_by`,
-                           IFNULL(`created_at`, CURRENT_TIMESTAMP)
-                    FROM `res_group`""");
-            Logs.info(Logs.Module.SYSTEM, "旧分组表数据已迁至 olt_res_group", "行数",
-                    jdbcTemplate.queryForObject("SELECT COUNT(*) FROM `olt_res_group`", Integer.class));
+    /** 索引缺失时补建（老库升级用）。 */
+    private void addIndexIfMissing(String table, String index, String ddl) {
+        Integer n = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM information_schema.STATISTICS" +
+                " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?",
+                Integer.class, table, index);
+        if (n == null || n == 0) {
+            jdbcTemplate.execute(ddl);
+            Logs.info(Logs.Module.SYSTEM, "补建分组索引", "表", table, "索引", index);
         }
-        if (tableExists("res_group_member")) {
-            if (!tableExistsWithData("olt_res_group_member")) {
+    }
+
+    /** 迁移标记是否已应用。 */
+    private boolean isMigrationApplied(String name) {
+        Integer n = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM `sys_schema_migration` WHERE `name` = ?", Integer.class, name);
+        return n != null && n > 0;
+    }
+
+    /** 记录一次性迁移标记（重复执行被主键挡住）。 */
+    private void markMigrationApplied(String name) {
+        jdbcTemplate.update("INSERT IGNORE INTO `sys_schema_migration` (`name`) VALUES (?)", name);
+    }
+
+    private void migrateFromLegacyTables() {
+        if (!isMigrationApplied("group_split_v1")) {
+            if (tableExists("res_group") && !tableExistsWithData("olt_res_group")) {
+                jdbcTemplate.update("""
+                        INSERT INTO `olt_res_group`
+                            (`id`,`parent_id`,`parent_civil_code`,`civil_code`,`name`,`sort`,`remark`,`created_by`,`created_at`)
+                        SELECT `id`,`parent_id`,`parent_civil_code`,`civil_code`,`name`,`sort`,`remark`,`created_by`,
+                               IFNULL(`created_at`, CURRENT_TIMESTAMP)
+                        FROM `res_group`""");
+                Logs.info(Logs.Module.SYSTEM, "旧分组表数据已一次性迁至 olt_res_group", "行数",
+                        jdbcTemplate.queryForObject("SELECT COUNT(*) FROM `olt_res_group`", Integer.class));
+            }
+            markMigrationApplied("group_split_v1");
+        }
+        if (!isMigrationApplied("group_member_olt_split_v1")) {
+            if (tableExists("res_group_member") && !tableExistsWithData("olt_res_group_member")) {
                 jdbcTemplate.update("""
                         INSERT INTO `olt_res_group_member`
                             (`id`,`group_ref`,`member_type`,`member_id`,`member_ref`,`member_label`,`remark`,`created_by`,`created_at`)
                         SELECT `id`,`group_ref`,`member_type`,`member_id`,`member_ref`,`member_label`,`remark`,`created_by`,
                                IFNULL(`created_at`, CURRENT_TIMESTAMP)
                         FROM `res_group_member` WHERE `member_type` <> 'ONU'""");
-                Logs.info(Logs.Module.SYSTEM, "旧归属表 OLT 数据已迁至 olt_res_group_member");
+                Logs.info(Logs.Module.SYSTEM, "旧归属表 OLT 数据已一次性迁至 olt_res_group_member");
             }
-            if (!tableExistsWithData("onu_res_group_member")) {
+            markMigrationApplied("group_member_olt_split_v1");
+        }
+        if (!isMigrationApplied("group_member_onu_split_v1")) {
+            if (tableExists("res_group_member") && !tableExistsWithData("onu_res_group_member")) {
                 jdbcTemplate.update("""
                         INSERT INTO `onu_res_group_member`
                             (`id`,`group_ref`,`member_type`,`member_id`,`member_ref`,`member_label`,`remark`,`created_by`,`created_at`)
                         SELECT `id`,`group_ref`,`member_type`,`member_id`,`member_ref`,`member_label`,`remark`,`created_by`,
                                IFNULL(`created_at`, CURRENT_TIMESTAMP)
                         FROM `res_group_member` WHERE `member_type` = 'ONU'""");
-                Logs.info(Logs.Module.SYSTEM, "旧归属表光猫数据已迁至 onu_res_group_member");
+                Logs.info(Logs.Module.SYSTEM, "旧归属表光猫数据已一次性迁至 onu_res_group_member");
             }
+            markMigrationApplied("group_member_onu_split_v1");
         }
     }
 

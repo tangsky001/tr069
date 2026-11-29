@@ -84,8 +84,8 @@ public class CpeProperties {
 
     /** SN 粒度令牌桶限流开关 */
     private boolean rateLimitEnabled = true;
-    private int rateLimitCapacity = 10;
-    private int rateLimitRefillPerMinute = 12;
+    private int rateLimitCapacity = 20;
+    private int rateLimitRefillPerMinute = 30;
 
     /** 设备档案缓存 TTL（秒） */
     private int deviceInfoTtlSeconds = 600;

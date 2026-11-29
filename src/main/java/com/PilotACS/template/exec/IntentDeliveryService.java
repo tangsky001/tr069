@@ -1,5 +1,6 @@
 package com.PilotACS.template.exec;
 
+import com.PilotACS.common.log.Logs;
 import com.PilotACS.cpe.model.CpeParam;
 import com.PilotACS.cpe.model.DeviceData;
 import com.PilotACS.cpe.service.BusinessPaths;
@@ -8,7 +9,6 @@ import com.PilotACS.cpe.session.CwmpSession;
 import com.PilotACS.cpe.store.CpeStore;
 import com.PilotACS.common.exception.BusinessException;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.net.URI;
@@ -25,7 +25,6 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** 意图下发服务：把配置模板的意图字段翻译成设备真实参数并执行。 */
-@Slf4j
 @Service
 @RequiredArgsConstructor
 public class IntentDeliveryService {
@@ -103,7 +102,7 @@ public class IntentDeliveryService {
                         renderOther(root, data, fields, plan, detail);
                 default -> throw new BusinessException("未知模板类型: " + category);
             }
-            log.info("[下发] 计划生成 sn={} 类别={} 增量={} 步骤={} 条: {}", sn, category, incremental,
+            Logs.info(Logs.Module.TEMPLATE, "[下发] 计划生成 sn={} 类别={} 增量={} 步骤={} 条: {}", sn, category, incremental,
                     plan.size(), plan.stream().map(Map.Entry::getKey).toList());
             // master 口径：计划渲染完（耗时不占挂起窗口），先反向唤醒并等设备建链，
             // 再提交第一条指令——避免"指令先入队、会话还没建立"只能等周期上报
@@ -117,6 +116,7 @@ public class IntentDeliveryService {
             String connObj = null;
             Set<Integer> knownInstances = null;
             Map<String, String> expected = new LinkedHashMap<>();
+            boolean verifiedBeforeReboot = false;
             for (Map.Entry<String, String> step : plan) {
                 String desc = step.getKey();
                 Map<String, Object> taskParams = parseParams(step.getValue());
@@ -155,23 +155,47 @@ public class IntentDeliveryService {
                         }
                     }
                 }
+                // master/修复版口径：Reboot 前先把已写入参数回读校验完——
+                // 重启后参数树重建，事后回读会失真甚至漏校验
+                if ("Reboot".equals(type) && !expected.isEmpty()) {
+                    verify(sn, expected, detail, out);
+                    expected.clear();
+                    verifiedBeforeReboot = true;
+                    if (Boolean.FALSE.equals(out.get("success"))) {
+                        allOk = false;
+                        rollbackCreatedWan(sn, connObj, newCdInstance, newInstance, detail, username);
+                        break;
+                    }
+                }
                 Map<String, Object> stepResult = runTask(sn, type, realPath, taskParams, username);
                 boolean ok = stepResult != null && Boolean.TRUE.equals(stepResult.get("ok"));
                 String fault = stepResult == null ? "无结果"
                         : String.valueOf(stepResult.getOrDefault("fault", ""));
-                log.info("[下发] 步骤 sn={} 任务={} 类型={} 路径={} 结果={}", sn, desc, type, realPath,
+                Logs.info(Logs.Module.TEMPLATE, "[下发] 步骤 sn={} 任务={} 类型={} 路径={} 结果={}", sn, desc, type, realPath,
                         ok ? "成功" : "失败(" + fault + ")");
                 if (!ok && "DeleteObject".equals(type)) {
                     // 设备拒绝删除（9002 占用/内置不可删）或对象已不存在（9005）都按「没清掉」处理，
                     // 跳过该连接继续下发——总比整单判死、新业务一条都发不下去强（master 口径）
-                    detail.add(row("跳过: " + desc, realPath, "skip", fault));
+                    String note = "";
+                    // 9005=对象不存在，无需禁用；其余拒绝（9001/9002/9003/9008 等）先尝试禁用旧连接，
+                    // 减少端口冲突残留（修复版口径）
+                    if ((realPath.contains(".WANIPConnection.") || realPath.contains(".WANPPPConnection."))
+                            && !fault.contains("9005")) {
+                        boolean disabled = tryDisableLegacyWan(sn, realPath, username);
+                        note = disabled ? "，已禁用旧连接后继续新建"
+                                : "，禁用旧连接未成功，注意排查端口冲突";
+                        Logs.warn(Logs.Module.TEMPLATE, "[下发] 设备拒绝删除存量连接 sn={} path={} fault={} disabled={}",
+                                sn, realPath, fault, disabled);
+                    }
+                    detail.add(row("跳过: " + desc, realPath, "skip",
+                            "设备固件拒绝删除存量连接(" + fault + ")" + note));
                     continue;
                 }
                 if (!ok && taskParams.get("deleteVerify") != null) {
                     // 删后确认失败（条目未归零/设备不支持该叶子）：提示但不中断，
                     // 与「删除失败跳过继续」口径一致，残留实例由下次清理兜底
                     detail.add(row("跳过: " + desc, realPath, "skip", fault));
-                    log.warn("[下发] 删后确认未通过 sn={} 详情={}", sn, fault);
+                    Logs.warn(Logs.Module.TEMPLATE, "[下发] 删后确认未通过 sn={} 详情={}", sn, fault);
                     continue;
                 }
                 if ("AddObject".equals(type) && ok) {
@@ -186,7 +210,7 @@ public class IntentDeliveryService {
                             newCdInstance = fallback;
                             usedFallbackCd = true;
                         }
-                        log.info("[下发] AddObject 新 WANConnectionDevice 实例号={}（设备返回={}，兜底={}）",
+                        Logs.info(Logs.Module.TEMPLATE, "[下发] AddObject 新 WANConnectionDevice 实例号={}（设备返回={}，兜底={}）",
                                 newCdInstance, result, fallback);
                     } else {
                         if (parsed != null) {
@@ -195,7 +219,7 @@ public class IntentDeliveryService {
                         } else {
                             newInstance = fallback;
                             usedFallbackInstance = true;
-                            log.warn("[下发] AddObject 结果未解析到实例号，只能用兜底={}（结果={}），SPV 可能写向不存在的实例",
+                            Logs.warn(Logs.Module.TEMPLATE, "[下发] AddObject 结果未解析到实例号，只能用兜底={}（结果={}），SPV 可能写向不存在的实例",
                                     fallback, result);
                         }
                     }
@@ -214,7 +238,7 @@ public class IntentDeliveryService {
                         }
                     }
                     if (!"conn_device".equals(role)) {
-                        log.info("[下发] AddObject 新实例号={}（设备返回={}，兜底={}）", newInstance, result, fallback);
+                        Logs.info(Logs.Module.TEMPLATE, "[下发] AddObject 新实例号={}（设备返回={}，兜底={}）", newInstance, result, fallback);
                     }
                 }
                 // 整批 SPV 参数级被拒时逐条重发定位
@@ -229,7 +253,7 @@ public class IntentDeliveryService {
                             Map<String, Object> r2 = runTask(sn, "SetParameterValues", "",
                                     Map.of("values", List.copyOf(fixed)), username);
                             if (r2 != null && Boolean.TRUE.equals(r2.get("ok"))) {
-                                log.info("[下发] SPV 整批被拒：CD 实例号校正 {}→{} 后整包重发成功 sn={}",
+                                Logs.info(Logs.Module.TEMPLATE, "[下发] SPV 整批被拒：CD 实例号校正 {}→{} 后整包重发成功 sn={}",
                                         newCdInstance, realCd, sn);
                                 ok = true;
                                 fault = "";
@@ -246,7 +270,7 @@ public class IntentDeliveryService {
                             Map<String, Object> r2 = runTask(sn, "SetParameterValues", "",
                                     Map.of("values", List.copyOf(fixed)), username);
                             if (r2 != null && Boolean.TRUE.equals(r2.get("ok"))) {
-                                log.info("[下发] SPV 整批被拒：实例号校正 {}→{} 后整包重发成功 sn={}",
+                                Logs.info(Logs.Module.TEMPLATE, "[下发] SPV 整批被拒：实例号校正 {}→{} 后整包重发成功 sn={}",
                                         newInstance, real, sn);
                                 ok = true;
                                 fault = "";
@@ -254,22 +278,30 @@ public class IntentDeliveryService {
                                 newInstance = real;
                                 usedFallbackInstance = false;
                             } else {
-                                log.warn("[下发] SPV 实例号校正 {}→{} 整包重发仍失败 sn={}",
+                                Logs.warn(Logs.Module.TEMPLATE, "[下发] SPV 实例号校正 {}→{} 整包重发仍失败 sn={}",
                                         newInstance, real, sn);
                             }
                         } else if (real == null) {
-                            log.warn("[下发] SPV 整批被拒且参数树未发现新实例（AddObject 可能返回 Status=1 待重启生效）sn={}",
+                            Logs.warn(Logs.Module.TEMPLATE, "[下发] SPV 整批被拒且参数树未发现新实例（AddObject 可能返回 Status=1 待重启生效）sn={}",
                                     sn);
                         }
                     }
                     if (!ok) {
                         LocateResult located = new LocateResult();
                         locateRejected(sn, effective, detail, located);
+                        if (located.abortedReason != null) {
+                            // 设备离线/超时等非参数错误熔断：继续逐条重发没有意义
+                            detail.add(row("执行: " + desc, realPath, "fail", located.abortedReason));
+                            allOk = false;
+                            rollbackCreatedWan(sn, connObj, newCdInstance, newInstance, detail, username);
+                            break;
+                        }
                         if (!located.rejected.isEmpty()) {
                             detail.add(row("执行: " + desc, realPath, "fail",
                                     "整批被拒，逐条重发（含换写法）后仍有 " + located.rejected.size()
                                             + " 个参数被拒: " + String.join("; ", located.rejected)));
                             allOk = false;
+                            rollbackCreatedWan(sn, connObj, newCdInstance, newInstance, detail, username);
                             break; // 核心参数写不进去，继续发没意义
                         }
                         ok = true;
@@ -288,30 +320,42 @@ public class IntentDeliveryService {
                                 || name.contains("KeyPassphrase")) {
                             continue;
                         }
+                        // 固件会按 VLAN/业务自动派生 WAN 连接名（如 2_INTERNET_R_VID_41），
+                        // 写入后回读必然不一致，不能作为下发成败依据——不进回读期望集
+                        if (isAutoNamedWanLeaf(name)) {
+                            continue;
+                        }
                         expected.put(name, val);
                     }
                 }
                 if (!ok) {
                     allOk = false;
+                    // 失败终止时清理本批次新建的 WAN 实例，避免残留半成品连接（修复版口径）
+                    rollbackCreatedWan(sn, connObj, newCdInstance, newInstance, detail, username);
                     break;
                 }
             }
             out.put("success", allOk);
             if (allOk) {
-                verify(sn, expected, detail, out);
+                // 先给 error 置空，回读校验失败时由 verify 写入具体原因（后写会覆盖）
+                out.put("error", "");
+                if (!verifiedBeforeReboot) {
+                    verify(sn, expected, detail, out);
+                }
+            } else {
+                out.put("error", "存在失败步骤，详见 detail");
             }
-            out.put("error", allOk ? "" : "存在失败步骤，详见 detail");
-            log.info("[下发] 结束 sn={} 类别={} 成功={} verified={} 步骤={} 条",
-                    sn, category, allOk, out.get("verified"), detail.size());
+            Logs.info(Logs.Module.TEMPLATE, "[下发] 结束 sn={} 类别={} 成功={} verified={} 步骤={} 条",
+                    sn, category, out.get("success"), out.get("verified"), detail.size());
             return out;
         } catch (BusinessException e) {
-            log.warn("[下发] 计划失败 sn={} 类别={} 原因={}", sn, category, e.getMessage());
+            Logs.warn(Logs.Module.TEMPLATE, "[下发] 计划失败 sn={} 类别={} 原因={}", sn, category, e.getMessage());
             detail.add(row("计划", "", "fail", e.getMessage()));
             out.put("success", false);
             out.put("error", e.getMessage());
             return out;
         } catch (Exception e) {
-            log.warn("意图下发异常 sn={} category={}", sn, category, e);
+            Logs.warn(Logs.Module.TEMPLATE, "意图下发异常 sn={} category={}", sn, category, e);
             detail.add(row("计划", "", "fail", e.getMessage()));
             out.put("success", false);
             out.put("error", e.getMessage());
@@ -342,9 +386,16 @@ public class IntentDeliveryService {
         }
         String status = String.valueOf(task.get("status"));
         boolean ok = "success".equals(status);
-        String fault = String.valueOf(task.get("fault_code"));
-        if (fault == null || "null".equals(fault) || fault.isBlank()) {
-            fault = String.valueOf(task.get("result_content"));
+        // 故障信息拼全：只看 fault_code 经常无法定位原因（如 9002 与具体描述），带上 fault_string
+        String faultCode = String.valueOf(task.get("fault_code"));
+        String faultString = String.valueOf(task.get("fault_string"));
+        String fault;
+        if (faultCode == null || "null".equals(faultCode) || faultCode.isBlank()) {
+            fault = faultString != null && !"null".equals(faultString) && !faultString.isBlank()
+                    ? faultString : String.valueOf(task.get("result_content"));
+        } else {
+            fault = faultString != null && !"null".equals(faultString) && !faultString.isBlank()
+                    ? faultCode + " " + faultString : faultCode;
         }
         // result_content 必须带回：AddObject 靠它解析设备返回的真实实例号
         return Map.of("ok", ok, "fault", ok ? "" : fault,
@@ -356,6 +407,49 @@ public class IntentDeliveryService {
             return new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
         } catch (Exception e) {
             throw new BusinessException("任务参数解析失败: " + e.getMessage());
+        }
+    }
+
+    /** 删不掉的存量 WAN 连接退而禁用（Enable=0），避免与新连接端口冲突（修复版口径） */
+    private boolean tryDisableLegacyWan(String sn, String realPath, String username) {
+        try {
+            String enablePath = (realPath.endsWith(".") ? realPath : realPath + ".") + "Enable";
+            Map<String, Object> spvParams = new LinkedHashMap<>();
+            spvParams.put("values", List.of(item(enablePath, "0", "xsd:boolean")));
+            spvParams.put("__summary", "禁用不可删除的存量WAN");
+            Map<String, Object> r = runTask(sn, "SetParameterValues", "", spvParams, username);
+            return r != null && Boolean.TRUE.equals(r.get("ok"));
+        } catch (Exception e) {
+            Logs.debug(Logs.Module.TEMPLATE, "[下发] 尝试禁用存量 WAN 跳过 sn={} path={}: {}", sn, realPath, e.getMessage());
+            return false;
+        }
+    }
+
+    /** 下发失败终止时清理本批次新建的 WAN 实例，避免残留半成品连接（修复版 rollbackCreatedWan 口径） */
+    private void rollbackCreatedWan(String sn, String connObj, String newCdInstance, String newInstance,
+                                    List<Map<String, String>> detail, String username) {
+        if (newInstance != null && connObj != null) {
+            tryDeleteQuiet(sn, connObj + newInstance + ".", "失败回滚",
+                    "已清理失败残留的新建 WAN 实例", detail, username);
+        }
+        if (newCdInstance != null && connObj != null && connObj.contains("__NEW_CD__.")) {
+            // connObj 形如 ...WANConnectionDevice.__NEW_CD__.WANIPConnection.，CD 路径截到 WANConnectionDevice.
+            int cut = connObj.indexOf("__NEW_CD__.") + "__NEW_CD__.".length();
+            tryDeleteQuiet(sn, connObj.substring(0, cut) + newCdInstance + ".", "失败回滚",
+                    "已清理失败残留的新建 WANConnectionDevice", detail, username);
+        }
+    }
+
+    /** 静默回滚删除：结果只记 detail，不再抛错影响主流程 */
+    private void tryDeleteQuiet(String sn, String path, String step, String okMsg,
+                                List<Map<String, String>> detail, String username) {
+        try {
+            Map<String, Object> rb = runTask(sn, "DeleteObject", path, Map.of(), username);
+            boolean ok = rb != null && Boolean.TRUE.equals(rb.get("ok"));
+            detail.add(row(step, path, ok ? "ok" : "skip", ok ? okMsg
+                    : "回滚清理未成功: " + String.valueOf(rb == null ? "" : rb.get("fault"))));
+        } catch (Exception e) {
+            Logs.debug(Logs.Module.TEMPLATE, "[下发] 回滚清理新建 WAN 实例异常 sn={} path={}: {}", sn, path, e.getMessage());
         }
     }
 
@@ -373,35 +467,69 @@ public class IntentDeliveryService {
             // 用合并树比对：会话里刚采集/刚写入的参数立刻可见，不用等落库
             DeviceData data = loadMergedDeviceData(sn);
             int diff = 0;
+            List<String> diffSummary = new ArrayList<>();
             for (Map.Entry<String, String> e : expected.entrySet()) {
                 String actual = data.has(e.getKey()) ? data.value(e.getKey()) : null;
                 if (actual == null) {
                     detail.add(row("回读确认", e.getKey(), "fail", "设备未上报该参数"));
+                    if (diffSummary.size() < 3) {
+                        diffSummary.add(e.getKey() + "(未返回)");
+                    }
                     diff++;
-                } else if (!same(actual, e.getValue())) {
+                } else if (!same(e.getKey(), actual, e.getValue())) {
                     detail.add(row("回读确认", e.getKey(), "fail",
                             "期望 " + e.getValue() + "，设备实际 " + actual));
+                    if (diffSummary.size() < 3) {
+                        diffSummary.add(e.getKey() + "(期望=" + e.getValue() + ", 实际=" + actual + ")");
+                    }
                     diff++;
                 }
             }
             out.put("verified", diff == 0 ? "yes" : "partial");
             out.put("verifyTotal", expected.size());
             out.put("verifyDiff", diff);
-            log.info("[下发] 回读确认 sn={} 比对={} 个 差异={} 个", sn, expected.size(), diff);
+            Logs.info(Logs.Module.TEMPLATE, "[下发] 回读确认 sn={} 比对={} 个 差异={} 个{}", sn, expected.size(), diff,
+                    diffSummary.isEmpty() ? "" : " 差异项=" + diffSummary);
             if (diff == 0) {
                 detail.add(row("回读确认", expected.size() + " 个参数全部一致", "ok", ""));
+            } else {
+                // 回读不一致按失败口径：写了一半的配置不能被当成下发成功（修复版口径）
+                out.put("success", false);
+                out.put("error", "下发参数回读校验存在 " + diff + "/" + expected.size()
+                        + " 个参数不一致: " + String.join("; ", diffSummary));
             }
         } catch (Exception e) {
-            log.warn("回读确认失败 sn={}", sn, e);
+            Logs.warn(Logs.Module.TEMPLATE, "回读确认失败 sn={}", sn, e);
             out.put("verified", "unknown");
+            out.put("success", false);
+            out.put("error", "下发参数回读校验异常: " + e.getMessage());
             detail.add(row("回读确认", "", "skip", "回读失败: " + e.getMessage()));
         }
     }
 
-    /** 回读比对：宽松口径——1↔true、0↔false、WPAand11i↔WPA/WPA2 都算一致（原先只做大小写不敏感，写对了也误报 partial） */
-    private static boolean same(String a, String b) {
+    /** 设备自动派生命名的 WAN 叶子：固件会按 VLAN/业务自动改写连接名（如 2_INTERNET_R_VID_41），
+     *  写入后回读必然不一致，不参与回读校验（参数仍正常下发） */
+    private static boolean isAutoNamedWanLeaf(String path) {
+        return path != null && path.endsWith(".Name")
+                && (path.contains(".WANIPConnection.") || path.contains(".WANPPPConnection."));
+    }
+
+    /** 回读比对：宽松口径——1↔true、0↔false、WPAand11i↔WPA/WPA2、11i↔WPA2、Basic↔None；
+     *  SIP URI 只比用户号（域名/写法差异不算），ServiceList 比令牌集合（顺序/分隔符无关） */
+    private static boolean same(String path, String a, String b) {
         if (a == null || b == null) {
             return a == b;
+        }
+        if (a.equals(b)) {
+            return true;
+        }
+        if (path != null && (path.endsWith(".SIP.URI") || path.endsWith(".URI") || path.endsWith(".SIP_URI"))) {
+            String u1 = extractSipUser(a);
+            String u2 = extractSipUser(b);
+            return !u1.isEmpty() && u1.equals(u2);
+        }
+        if (path != null && path.toLowerCase(Locale.ROOT).endsWith("servicelist")) {
+            return normalizeServiceTokensForCompare(a).equals(normalizeServiceTokensForCompare(b));
         }
         String x = a.trim();
         String y = b.trim();
@@ -413,8 +541,41 @@ public class IntentDeliveryService {
         if (bx != null && by != null) {
             return bx.equals(by);
         }
-        return ("WPAand11i".equalsIgnoreCase(x) && "WPA/WPA2".equalsIgnoreCase(y))
-                || ("WPA/WPA2".equalsIgnoreCase(x) && "WPAand11i".equalsIgnoreCase(y));
+        if (("WPAand11i".equalsIgnoreCase(x) && "WPA/WPA2".equalsIgnoreCase(y))
+                || ("WPA/WPA2".equalsIgnoreCase(x) && "WPAand11i".equalsIgnoreCase(y))) {
+            return true;
+        }
+        if (("11i".equalsIgnoreCase(x) && "WPA2".equalsIgnoreCase(y))
+                || ("WPA2".equalsIgnoreCase(x) && "11i".equalsIgnoreCase(y))) {
+            return true;
+        }
+        return ("Basic".equalsIgnoreCase(x) && "None".equalsIgnoreCase(y))
+                || ("None".equalsIgnoreCase(x) && "Basic".equalsIgnoreCase(y));
+    }
+
+    /** ServiceList 比对用的令牌集合（VOICE 归一成 VOIP） */
+    private static Set<String> normalizeServiceTokensForCompare(String raw) {
+        Set<String> set = new LinkedHashSet<>();
+        if (raw == null || raw.isBlank()) {
+            return set;
+        }
+        for (String t : raw.split("[,_\\s/]+")) {
+            String u = t.trim().toUpperCase(Locale.ROOT);
+            if (u.isEmpty()) {
+                continue;
+            }
+            if ("VOICE".equals(u)) {
+                u = "VOIP";
+            }
+            set.add(u);
+        }
+        return set;
+    }
+
+    /** SIP 账号/URI 里剥出纯用户号（复用快照服务的清洗口径） */
+    private static String extractSipUser(String raw) {
+        String clean = com.PilotACS.cpe.service.BusinessSnapshotService.cleanSipNumber(raw);
+        return clean == null ? "" : clean;
     }
 
     private static Boolean parseBoolLoose(String s) {
@@ -437,7 +598,7 @@ public class IntentDeliveryService {
                 data.loadAll(session.getData().all());
             }
         } catch (Exception e) {
-            log.debug("[下发] 合并活会话数据失败 sn={}: {}", sn, e.getMessage());
+            Logs.debug(Logs.Module.TEMPLATE, "[下发] 合并活会话数据失败 sn={}: {}", sn, e.getMessage());
         }
         return data;
     }
@@ -498,7 +659,7 @@ public class IntentDeliveryService {
             taskService.awaitTask(taskId, 20);
             data.loadAll(loadMergedDeviceData(sn).all());
         } catch (Exception e) {
-            log.debug("[下发] WAN 预检轻量读取跳过 sn={}: {}", sn, e.getMessage());
+            Logs.debug(Logs.Module.TEMPLATE, "[下发] WAN 预检轻量读取跳过 sn={}: {}", sn, e.getMessage());
         }
     }
 
@@ -1613,7 +1774,7 @@ public class IntentDeliveryService {
                 }
                 putValue(values, data, lineBase, refBase, detail, "SIP 账号启用(" + parts[0] + ")", "1", "Enable");
                 putValue(values, data, lineBase, refBase, detail, "SIP URI(" + parts[0] + ")",
-                        "sip:" + parts[0] + "@" + (registrar == null ? "" : registrar),
+                        buildSipUriValue(data, lineBase, parts[0], registrar, uaDomain),
                         "URI", "SIP_URI", "URI;");
                 putValue(values, data, lineBase, refBase, detail, "SIP 账号名(" + parts[0] + ")",
                         parts[0], "AuthUserName");
@@ -1622,6 +1783,36 @@ public class IntentDeliveryService {
             }
         }
         emitSpv(plan, "SIP 参数包", values, detail);
+    }
+
+    /**
+     * 按设备已有 SIP URI 的格式构造新账号 URI（修复版口径）：
+     * 恒写 sip:user@registrar 会被期望裸号/带尖括号格式的固件拒收；
+     * 优先 uaDomain，其次 registrar 作域名。
+     */
+    private static String buildSipUriValue(DeviceData data, String lineBase, String user,
+                                           String registrar, String uaDomain) {
+        String domain = uaDomain != null && !uaDomain.isBlank() ? uaDomain
+                : (registrar == null ? "" : registrar);
+        String bare = extractSipUser(user);
+        String u = bare == null || bare.isBlank() ? user.trim() : bare;
+        String existing = data.value(lineBase + "URI");
+        if (existing == null || existing.isBlank()) {
+            existing = data.value(lineBase + "SIP_URI");
+        }
+        if (existing != null && !existing.isBlank()) {
+            String low = existing.trim().toLowerCase(Locale.ROOT);
+            if (low.startsWith("<sip:")) {
+                return domain.isBlank() ? "<sip:" + u + ">" : "<sip:" + u + "@" + domain + ">";
+            }
+            if (low.startsWith("sip:")) {
+                return domain.isBlank() ? "sip:" + u : "sip:" + u + "@" + domain;
+            }
+            if (existing.contains("@")) {
+                return domain.isBlank() ? u : u + "@" + domain;
+            }
+        }
+        return domain.isBlank() ? u : "sip:" + u + "@" + domain;
     }
 
     /** 渲染 LAN 网口意图（参考 master lan()：Enable / AutoNegotiate / DuplexMode / MaxSpeed） */
@@ -1787,6 +1978,14 @@ public class IntentDeliveryService {
         Map<String, TypedVal> values = new LinkedHashMap<>();
         boolean reboot = "true".equalsIgnoreCase(text(fields, "reboot_after"));
 
+        // 解除上网会话/终端数限制（运营商 MWband 系列私有节点，修复版口径）
+        if ("true".equalsIgnoreCase(text(fields, "unlock_limit"))) {
+            putValue(values, data, root, detail, "解除上网限制", "0",
+                    "Services.X_CMCC_MWBAND.Mode", "DeviceInfo.X_CT-COM_MWband.Enable",
+                    "DeviceInfo.X_CMCC_MWband.Enable", "DeviceInfo.X_CU-COM_MWband.Enable",
+                    "X_CT-COM_MWband.Enable", "X_CMCC_MWband.Enable");
+        }
+
         String telnet = text(fields, "telnet_enable");
         if ("true".equalsIgnoreCase(telnet)) {
             putValue(values, data, root, detail, "Telnet 开关", "1",
@@ -1803,6 +2002,40 @@ public class IntentDeliveryService {
                 "X_CMCC_AdminUserName", "X_HW_SuperUserName", "SuperUserName", "AdminUserName");
         putValue(values, data, root, detail, "超管密码", text(fields, "super_password"),
                 "X_CMCC_AdminPassword", "X_HW_SuperPassword", "SuperPassword", "AdminPassword");
+        // 清除逻辑 ID（LOID）：置空串清掉（putValue 不收空值，走 allowEmpty 直写）
+        if ("true".equalsIgnoreCase(text(fields, "clear_loid"))) {
+            String loidLeaf = leafRef(data, root, null,
+                    "DeviceInfo.X_HW_Loid", "X_CT-COM_UserInfo.UserName",
+                    "X_CMCC_UserInfo.UserName", "X_CMCC_UserInfo.LOID");
+            if (loidLeaf != null && putDirectAllowEmpty(values, data, null, loidLeaf, "")) {
+                detail.add(row("清除逻辑ID(LOID)", loidLeaf, "ok", ""));
+            } else {
+                detail.add(row("跳过参数", "清除逻辑ID(LOID)", "skip",
+                        "当前机型未暴露可写的 LOID/账号节点"));
+            }
+        }
+        // 开启 WAN 侧远程访问（修复版口径）
+        if ("true".equalsIgnoreCase(text(fields, "wan_access"))) {
+            putValue(values, data, root, detail, "开启 WAN 侧访问", "1",
+                    "DeviceInfo.X_CMCC_ServiceManage.TelnetWANEnable",
+                    "X_HW_Security.AclServices.TELNETWanEnable",
+                    "X_HW_Security.AclServices.HTTPWanEnable",
+                    "UserInterface.RemoteAccess.Enable");
+        }
+        // 禁用光猫日志功能（修复版口径）
+        if ("true".equalsIgnoreCase(text(fields, "log_disable"))) {
+            putValue(values, data, root, detail, "禁用光猫日志功能", "0",
+                    "DeviceInfo.X_HW_Syslog.Enable", "DeviceInfo.X_CMCC_Syslog.Enable",
+                    "DeviceInfo.X_CT-COM_Syslog.Enable", "DeviceInfo.X_CU-COM_Syslog.Enable");
+        }
+        // 关闭 WiFi 共享隔离（AP 隔离/端口隔离，修复版口径）
+        if ("true".equalsIgnoreCase(text(fields, "wifi_isolation_disable"))) {
+            putValue(values, data, root, detail, "关闭WiFi共享隔离 (端口&STA)", "0",
+                    "LANDevice.1.X_CMCC_WLANShare.1.STAIsolation",
+                    "LANDevice.1.X_CMCC_WLANShare.1.PortIsolation",
+                    "LANDevice.1.WLANConfiguration.1.IsolationEnable",
+                    "LANDevice.1.WLANConfiguration.5.IsolationEnable");
+        }
         if ("true".equalsIgnoreCase(text(fields, "firewall_disable"))) {
             putValue(values, data, root, detail, "防火墙关闭", "0",
                     "X_CMCC_FirewallEnable", "FirewallEnabled", "X_HW_FirewallEnabled");
@@ -1813,6 +2046,13 @@ public class IntentDeliveryService {
                     "enable".equalsIgnoreCase(igmp) ? "1" : "0",
                     "X_CMCC_IGMPEnable", "IGMPEnabled", "X_CT-COM_IGMPEnable",
                     "X_HW_IGMPEnable", "X_CU_IGMPEnable");
+        }
+        if ("disable".equalsIgnoreCase(igmp)) {
+            // 关 IGMP 时联动关掉 Snooping/Proxy，只关总开关部分机型组播仍生效（修复版口径）
+            putOptionalValue(values, data, root, null, "关闭 IGMP Snooping", "0",
+                    "Services.X_CMCC_IPTV.SnoopingEnable", "Services.X_HW_IPTV.SnoopingEnable");
+            putOptionalValue(values, data, root, null, "关闭 IGMP Proxy", "0",
+                    "Services.X_CMCC_IPTV.ProxyEnable", "Services.X_HW_IPTV.BridgeWanProxyEnable");
         }
         String mode = text(fields, "multicast_mode");
         if (mode != null && !"auto".equalsIgnoreCase(mode) && !mode.isBlank()) {
@@ -2301,7 +2541,7 @@ public class IntentDeliveryService {
         }
         String mapped = IP_PROTOCOL_MODES.get(v.toLowerCase(Locale.ROOT).replace(" ", ""));
         if (mapped == null) {
-            log.warn("[下发] IP 协议值无法识别，按 IPv4 下发: {}", value);
+            Logs.warn(Logs.Module.TEMPLATE, "[下发] IP 协议值无法识别，按 IPv4 下发: {}", value);
             return "1";
         }
         return mapped;
@@ -2391,19 +2631,25 @@ public class IntentDeliveryService {
     private static class LocateResult {
         final List<Map<String, String>> accepted = new ArrayList<>();
         final List<String> rejected = new ArrayList<>();
+        /** 预算耗尽或设备离线等熔断原因；非 null 表示逐条定位被中止 */
+        String abortedReason;
     }
 
-    /** 从 AddObject 任务结果解析设备返回的实例号 */
+    /** 单参数试写结果：ok=写入成功；parameterReject=true 表示 9003-9008 参数级拒绝（可换写法重试） */
+    private record WriteAttempt(boolean ok, boolean parameterReject, String fault) {
+    }
+
+    /** 从 AddObject 任务结果解析设备返回的实例号（必须为正整数：0 说明设备没给出有效实例） */
     private static String parseInstanceNumber(String result) {
         if (result == null || result.isBlank() || "null".equals(result)) {
             return null;
         }
         Matcher m = INSTANCE_NUMBER.matcher(result);
         if (m.find()) {
-            return m.group(1);
+            return "0".equals(m.group(1)) ? null : m.group(1);
         }
         m = INSTANCE_NUMBER_LOOSE.matcher(result);
-        return m.find() ? m.group(1) : null;
+        return m.find() && !"0".equals(m.group(1)) ? m.group(1) : null;
     }
 
     /** 解析 renderWan 快照里的存量实例号清单（逗号分隔） */
@@ -2435,7 +2681,7 @@ public class IntentDeliveryService {
                     }
                 }
             } catch (Exception e) {
-                log.warn("[下发] 实例号实测读参数树失败 sn={}: {}", sn, e.getMessage());
+                Logs.warn(Logs.Module.TEMPLATE, "[下发] 实例号实测读参数树失败 sn={}: {}", sn, e.getMessage());
             }
             try {
                 Thread.sleep(1000);
@@ -2464,25 +2710,77 @@ public class IntentDeliveryService {
         return out;
     }
 
-    /** 整批 SPV 被拒时逐条重发定位，设备不认的开关类记 skip */
+    /** 逐条定位预算：超时/RPC 次数达上限即中止，避免长时间逐条轰炸设备（修复版口径） */
+    private static final long LOCATE_WALL_BUDGET_MS = 240_000L;
+    private static final int LOCATE_MAX_RPCS = 30;
+
+    /**
+     * 整批 SPV 被拒时逐条重发定位（修复版口径）：
+     * 带 RPC 次数/时间预算与非参数错误熔断（设备离线/超时立即中止）；
+     * 启用类开关延到最后处理，核心参数没落定不启用半成品配置；设备不认的开关类记失败。
+     */
     private void locateRejected(String sn, List<Map<String, String>> values,
                                 List<Map<String, String>> detail, LocateResult out) {
+        long deadline = System.currentTimeMillis() + LOCATE_WALL_BUDGET_MS;
+        int maxRpcs = Math.min(Math.max(values.size() * 2, 10), LOCATE_MAX_RPCS);
+        int usedRpcs = 0;
+        String sipDomain = extractSipDomainFromBatch(values);
+        List<Map<String, String>> ordered = new ArrayList<>();
+        List<Map<String, String>> deferredEnables = new ArrayList<>();
         for (Map<String, String> v : values) {
+            if (isEnableTurnOnLeaf(String.valueOf(v.get("name")), v.get("value"))) {
+                deferredEnables.add(v);
+            } else {
+                ordered.add(v);
+            }
+        }
+        ordered.addAll(deferredEnables);
+        for (Map<String, String> v : ordered) {
             String name = String.valueOf(v.get("name"));
             String raw = v.get("value") == null ? "" : v.get("value");
-            if (values.size() > 1 && tryWriteOne(sn, v)) {
-                out.accepted.add(v);
+            if (!out.rejected.isEmpty() && isEnableTurnOnLeaf(name, raw)) {
+                detail.add(row("跳过启用", name, "skip", "核心参数被拒，禁止启用半成品配置"));
                 continue;
             }
+            if (System.currentTimeMillis() >= deadline || usedRpcs >= maxRpcs) {
+                out.abortedReason = "逐条定位超出预算（耗时或 RPC 次数达上限 " + usedRpcs + "/"
+                        + maxRpcs + "），已中止";
+                return;
+            }
+            if (values.size() > 1) {
+                usedRpcs++;
+                WriteAttempt first = tryWriteOne(sn, v);
+                if (first.ok()) {
+                    out.accepted.add(v);
+                    continue;
+                }
+                if (!first.parameterReject()) {
+                    out.abortedReason = "逐条定位期间设备超时或离线（非参数错误），已熔断中止: "
+                            + first.fault();
+                    return;
+                }
+            }
             Map<String, String> accepted = null;
-            for (Map<String, String> alt : alternates(v)) {
-                if (tryWriteOne(sn, alt)) {
+            for (Map<String, String> alt : alternates(v, sipDomain)) {
+                if (System.currentTimeMillis() >= deadline || usedRpcs >= maxRpcs) {
+                    out.abortedReason = "逐条定位超出预算（耗时或 RPC 次数达上限 " + usedRpcs + "/"
+                            + maxRpcs + "），已中止";
+                    return;
+                }
+                usedRpcs++;
+                WriteAttempt attempt = tryWriteOne(sn, alt);
+                if (attempt.ok()) {
                     accepted = alt;
                     break;
                 }
+                if (!attempt.parameterReject()) {
+                    out.abortedReason = "逐条定位期间设备超时或离线（非参数错误），已熔断中止: "
+                            + attempt.fault();
+                    return;
+                }
             }
             if (accepted != null) {
-                log.info("[下发] 参数换写法后被设备接受: {}={}（type {} -> {}）",
+                Logs.info(Logs.Module.TEMPLATE, "[下发] 参数换写法后被设备接受: {}={}（type {} -> {}）",
                         name, accepted.get("value"), v.get("type"), accepted.get("type"));
                 out.accepted.add(accepted);
                 continue;
@@ -2490,13 +2788,13 @@ public class IntentDeliveryService {
             // 次要调优参数（优先级策略/频宽/信道策略等）设备不认时降级为 skip，
             // 不再整批失败——但连接启用/寻址/业务绑定等核心开关维持失败口径
             if (!isSwitch(name) && isOptionalSecondaryLeaf(name)) {
-                log.info("[下发] 次要调优参数设备不认，跳过不阻断: {}={}", name, raw);
+                Logs.info(Logs.Module.TEMPLATE, "[下发] 次要调优参数设备不认，跳过不阻断: {}={}", name, raw);
                 detail.add(row("参数降级跳过", name, "skip",
                         "次要调优参数，逐条重发（含换写法）仍被设备拒绝，不阻断整批下发"));
                 continue;
             }
             if (isSwitch(name)) {
-                log.warn("[下发] 启用开关类参数设备不接受: {}（按失败处理，不再静默跳过）", name);
+                Logs.warn(Logs.Module.TEMPLATE, "[下发] 启用开关类参数设备不接受: {}（按失败处理，不再静默跳过）", name);
                 detail.add(row("参数被拒", name, "fail",
                         "开关类参数（Enable/NATEnabled 等）逐条重发（含换写法）仍被设备拒绝，"
                                 + "新连接可能无法启用，按失败处理"));
@@ -2505,6 +2803,59 @@ public class IntentDeliveryService {
             }
             out.rejected.add(name + "=" + raw + "（type=" + v.get("type") + "）");
             detail.add(row("参数被拒", name, "fail", "逐条重发（含换写法）仍被设备拒绝，值=" + raw));
+        }
+    }
+
+    /** 启用类取 1/true 的开关叶子：定位重发时延后处理，禁止半成品启用 */
+    private static boolean isEnableTurnOnLeaf(String name, String raw) {
+        if (name == null || raw == null) {
+            return false;
+        }
+        String trimmed = raw.trim();
+        if (!("1".equals(trimmed) || "true".equalsIgnoreCase(trimmed))) {
+            return false;
+        }
+        return name.endsWith(".Enable") || name.endsWith(".RadioEnabled")
+                || name.endsWith("RadioEnable") || name.endsWith("WLANEnable");
+    }
+
+    /** 批量参数里推断 SIP 域名（UserAgentDomain 优先，其次 Registrar/Proxy） */
+    private static String extractSipDomainFromBatch(List<Map<String, String>> values) {
+        String fallback = null;
+        for (Map<String, String> v : values) {
+            String n = v.get("name");
+            String val = v.get("value");
+            if (n == null || val == null || val.isBlank()) {
+                continue;
+            }
+            if (n.endsWith("UserAgentDomain")) {
+                return val.trim();
+            }
+            if (fallback == null && (n.endsWith(".RegistrarServer") || n.endsWith(".ProxyServer"))) {
+                fallback = val.trim();
+            }
+        }
+        return fallback;
+    }
+
+    /** 单参数 SPV 试写；区分参数级拒绝（9003-9008）与设备离线/超时等非参数错误（后者要熔断） */
+    private WriteAttempt tryWriteOne(String sn, Map<String, String> item) {
+        try {
+            Map<String, Object> params = new LinkedHashMap<>();
+            params.put("values", List.of(new LinkedHashMap<>(item)));
+            Map<String, Object> r = runTask(sn, "SetParameterValues", "", params, "locate");
+            boolean ok = r != null && Boolean.TRUE.equals(r.get("ok"));
+            if (ok) {
+                return new WriteAttempt(true, false, "");
+            }
+            String fault = r == null ? "无结果" : String.valueOf(r.getOrDefault("fault", ""));
+            return new WriteAttempt(false, SPV_REJECT.matcher(fault).find(), fault);
+        } catch (IllegalArgumentException e) {
+            Logs.debug(Logs.Module.TEMPLATE, "[下发] 单参数试写本地校验跳过 {}: {}", item.get("name"), e.getMessage());
+            return new WriteAttempt(false, true, e.getMessage());
+        } catch (RuntimeException e) {
+            Logs.debug(Logs.Module.TEMPLATE, "[下发] 单参数试写执行异常 {}: {}", item.get("name"), e.getMessage());
+            return new WriteAttempt(false, false, e.getMessage());
         }
     }
 
@@ -2527,20 +2878,41 @@ public class IntentDeliveryService {
                 || u.endsWith("VLANPRI") || u.endsWith("DHCPENABLE");
     }
 
-    /** 单参数 SPV 试写 */
-    private boolean tryWriteOne(String sn, Map<String, String> item) {
-        Map<String, Object> params = new LinkedHashMap<>();
-        params.put("values", List.of(new LinkedHashMap<>(item)));
-        Map<String, Object> r = runTask(sn, "SetParameterValues", "", params, "locate");
-        return r != null && Boolean.TRUE.equals(r.get("ok"));
-    }
-
-    /** 生成同一参数的多种写法备选 */
-    private static List<Map<String, String>> alternates(Map<String, String> v) {
+    /** 生成同一参数的多种写法备选（修复版增强：SIP URI / ServerType / BeaconType / ServiceList / IPMode 口径互换） */
+    private static List<Map<String, String>> alternates(Map<String, String> v, String sipDomain) {
         List<Map<String, String>> alts = new ArrayList<>();
         String name = String.valueOf(v.get("name"));
         String raw = v.get("value") == null ? "" : v.get("value");
         String origType = baseType(v.get("type"));
+        // SIP URI 按 裸号/带域名/sip:/<sip:> 多种写法重试（部分固件只认其中一种）
+        if (name.endsWith(".SIP.URI") || name.endsWith(".URI") || name.endsWith(".SIP_URI")) {
+            String bare = extractSipUser(raw);
+            String host = sipDomain;
+            int at = raw.indexOf('@');
+            if ((host == null || host.isBlank()) && at > 0 && at < raw.length() - 1) {
+                host = raw.substring(at + 1).replace(">", "").trim();
+            }
+            Set<String> cands = new LinkedHashSet<>();
+            if (!bare.isBlank()) {
+                cands.add(bare);
+                if (host != null && !host.isBlank()) {
+                    cands.add(bare + "@" + host);
+                    cands.add("sip:" + bare + "@" + host);
+                    cands.add("<sip:" + bare + "@" + host + ">");
+                }
+                cands.add("sip:" + bare);
+            }
+            for (String c : cands) {
+                if (!c.equals(raw)) {
+                    alts.add(item(name, c, "string"));
+                }
+            }
+        }
+        // ServerType 字符串/数值口径互换
+        if (name.endsWith("ServerType") && "SIP".equalsIgnoreCase(raw)) {
+            alts.add(item(name, "1", "string"));
+            alts.add(item(name, "0", "string"));
+        }
         if (!"string".equals(origType)) {
             alts.add(item(name, raw, "string"));
         }
@@ -2564,6 +2936,47 @@ public class IntentDeliveryService {
             alts.add(item(name, "TKIP/AES", "string"));
         } else if ("TKIP/AES".equalsIgnoreCase(raw)) {
             alts.add(item(name, "TKIPandAES", "string"));
+        }
+        // BeaconType 口径互换（部分固件只认 WPA2/None 写法）
+        if ("11i".equalsIgnoreCase(raw) && name.endsWith(".BeaconType")) {
+            alts.add(item(name, "WPA2", "string"));
+        } else if ("WPA2".equalsIgnoreCase(raw) && name.endsWith(".BeaconType")) {
+            alts.add(item(name, "11i", "string"));
+        } else if ("Basic".equalsIgnoreCase(raw) && name.endsWith(".BeaconType")) {
+            alts.add(item(name, "None", "string"));
+        } else if ("None".equalsIgnoreCase(raw) && name.endsWith(".BeaconType")) {
+            alts.add(item(name, "Basic", "string"));
+        }
+        // ServiceList 令牌口径：VOICE↔VOIP、逗号↔下划线分隔互换（X_HW 用下划线）
+        if (name.toLowerCase(Locale.ROOT).endsWith("servicelist") && !raw.isBlank()) {
+            String swapped = raw.matches("(?i).*(?:^|[,_\\s])VOIP(?:$|[,_\\s]).*")
+                    ? raw.replaceAll("(?i)(^|[,_\\s])VOIP(?=$|[,_\\s])", "$1VOICE")
+                    : (raw.matches("(?i).*(?:^|[,_\\s])VOICE(?:$|[,_\\s]).*")
+                    ? raw.replaceAll("(?i)(^|[,_\\s])VOICE(?=$|[,_\\s])", "$1VOIP") : raw);
+            if (!swapped.equals(raw)) {
+                alts.add(item(name, swapped, "string"));
+            }
+            if (raw.contains(",")) {
+                alts.add(item(name, raw.replace(',', '_'), "string"));
+            } else if (raw.contains("_")) {
+                alts.add(item(name, raw.replace('_', ','), "string"));
+            }
+        }
+        // IPMode 数值/字符串口径互换
+        if (name.toLowerCase(Locale.ROOT).endsWith("ipmode")) {
+            if ("1".equals(raw)) {
+                alts.add(item(name, "IPv4", "string"));
+            } else if ("2".equals(raw)) {
+                alts.add(item(name, "IPv6", "string"));
+            } else if ("3".equals(raw)) {
+                alts.add(item(name, "Both", "string"));
+            } else if ("IPv4".equalsIgnoreCase(raw)) {
+                alts.add(item(name, "1", "int"));
+            } else if ("IPv6".equalsIgnoreCase(raw)) {
+                alts.add(item(name, "2", "int"));
+            } else if ("Both".equalsIgnoreCase(raw)) {
+                alts.add(item(name, "3", "int"));
+            }
         }
         return alts;
     }
@@ -2625,13 +3038,14 @@ public class IntentDeliveryService {
             return SERVICE_INTERNET;
         }
         List<String> out = new ArrayList<>();
-        for (String token : raw.split("[,，、+/\\s]+")) {
+        // 下划线也是分隔符：华为 X_HW_SERVICELIST 用下划线连接业务（逗号会被固件截断）
+        for (String token : raw.split("[,，、+/\\s_]+")) {
             String v = token.trim().toUpperCase(Locale.ROOT);
             if (v.isEmpty()) {
                 continue;
             }
             if (!SERVICE_TOKENS.contains(v)) {
-                log.warn("业务模式取值不在设备口径内，按 INTERNET 处理: {}", token);
+                Logs.warn(Logs.Module.TEMPLATE, "业务模式取值不在设备口径内，按 INTERNET 处理: {}", token);
                 v = SERVICE_INTERNET;
             }
             if (!out.contains(v)) {

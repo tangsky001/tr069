@@ -6,7 +6,9 @@
 
 package com.PilotACS.dashboard;
 
+import com.PilotACS.acl.DeviceAclService;
 import com.PilotACS.common.log.Logs;
+import com.PilotACS.common.security.UserContext;
 import com.PilotACS.olt.entity.OltBoard;
 import com.PilotACS.olt.entity.OltDevice;
 import com.PilotACS.olt.mapper.OltBoardMapper;
@@ -22,6 +24,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** 首页概览数据（OLT 统计 + 光猫聚合） */
 @Service
@@ -30,12 +33,19 @@ public class DashboardService {
 
     private final OltDeviceMapper deviceMapper;
     private final OltBoardMapper boardMapper;
+    private final DeviceAclService aclService;
     private final ObjectMapper objectMapper;
 
     /** 概览聚合数据 */
     public Map<String, Object> overview() {
-        List<OltDevice> devices = deviceMapper.selectList(new LambdaQueryWrapper<OltDevice>()
-                .orderByAsc(OltDevice::getId));
+        // 按 ACL 过滤当前用户无权查看的 OLT，null 表示不做限制
+        Set<Long> hidden = aclService.hiddenOltIds(UserContext.get());
+        LambdaQueryWrapper<OltDevice> qw = new LambdaQueryWrapper<OltDevice>()
+                .orderByAsc(OltDevice::getId);
+        if (hidden != null && !hidden.isEmpty()) {
+            qw.notIn(OltDevice::getId, hidden);
+        }
+        List<OltDevice> devices = deviceMapper.selectList(qw);
 
         Map<String, Object> olt = oltSection(devices);
         Map<String, Object> ont = ontSection(devices);

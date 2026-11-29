@@ -85,6 +85,15 @@ public class SysOperLogService extends ServiceImpl<SysOperLogMapper, SysOperLog>
         }
     }
 
+    /** 解析时间参数，兼容 yyyy-MM-dd HH:mm:ss 与 yyyy-MM-dd'T'HH:mm:ss 两种格式 */
+    private static LocalDateTime parseDateTime(String s) {
+        String v = s.trim();
+        if (v.contains("T")) {
+            return LocalDateTime.parse(v, INPUT);
+        }
+        return LocalDateTime.parse(v, FMT);
+    }
+
     /** 按条件查询操作日志 */
     public List<Map<String, Object>> search(Long limit, String module, String username,
                                             String keyword, String from, String to) {
@@ -100,13 +109,13 @@ public class SysOperLogService extends ServiceImpl<SysOperLogMapper, SysOperLog>
         }
         try {
             if (StringUtils.hasText(from)) {
-                qw.ge(SysOperLog::getCreatedAt, LocalDateTime.parse(from, INPUT));
+                qw.ge(SysOperLog::getCreatedAt, parseDateTime(from));
             }
             if (StringUtils.hasText(to)) {
-                qw.le(SysOperLog::getCreatedAt, LocalDateTime.parse(to, INPUT));
+                qw.le(SysOperLog::getCreatedAt, parseDateTime(to));
             }
         } catch (Exception e) {
-            throw new IllegalArgumentException("时间格式应为 yyyy-MM-ddTHH:mm:ss");
+            throw new IllegalArgumentException("时间格式应为 yyyy-MM-dd HH:mm:ss 或 yyyy-MM-ddTHH:mm:ss");
         }
         qw.orderByDesc(SysOperLog::getId);
         long size = (limit == null || limit <= 0) ? 200 : Math.min(limit, 1000);

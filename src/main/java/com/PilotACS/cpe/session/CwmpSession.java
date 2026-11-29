@@ -72,6 +72,8 @@ public class CwmpSession {
     /** 在飞 RPC 的下发时刻（毫秒），配合 collect-timeout 做无回执看门狗 */
     private volatile long pendingDispatchAt;
     private volatile int rpcCount;
+    /** RPC 在飞期间连续收到异常空 POST 的次数（只读 RPC 允许重发一次，防设备重传风暴） */
+    private volatile int emptyPostRetries;
 
     /** 会话是否已结束 */
     private volatile boolean ended;

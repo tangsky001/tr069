@@ -1,6 +1,8 @@
 package com.PilotACS.biz.service;
 
+import com.PilotACS.common.log.Logs;
 import com.PilotACS.biz.entity.BizTemplate;
+import com.PilotACS.biz.entity.BizTemplateExecution;
 import com.PilotACS.biz.entity.BizTemplateItem;
 import com.PilotACS.biz.mapper.BizTemplateExecutionMapper;
 import com.PilotACS.biz.mapper.BizTemplateItemMapper;
@@ -11,22 +13,22 @@ import com.PilotACS.biz.model.BizTemplateItemView;
 import com.PilotACS.biz.model.BizTemplateSaveRequest;
 import com.PilotACS.common.exception.BusinessException;
 import com.PilotACS.template.model.TemplateFieldDefs;
+import com.PilotACS.worklist.entity.Worklist;
+import com.PilotACS.worklist.mapper.WorklistMapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /** 业务模板服务 */
-@Slf4j
 @Service
 @RequiredArgsConstructor
 public class BizTemplateService {
@@ -34,6 +36,7 @@ public class BizTemplateService {
     private final BizTemplateMapper templateMapper;
     private final BizTemplateItemMapper itemMapper;
     private final BizTemplateExecutionMapper executionMapper;
+    private final WorklistMapper worklistMapper;
     private final ConfigTemplateResolver templateResolver;
     private final ObjectMapper objectMapper;
 
@@ -98,6 +101,9 @@ public class BizTemplateService {
 
     /** 成员视图 */
     public List<BizTemplateItemView> toItemViews(List<BizTemplateItem> items) {
+        if (items == null || items.isEmpty()) {
+            return List.of();
+        }
         List<BizTemplateItemView> views = new ArrayList<>();
         for (BizTemplateItem item : items) {
             BizTemplateItemView view = new BizTemplateItemView();
@@ -172,15 +178,25 @@ public class BizTemplateService {
             int order = 0;
             for (BizTemplateItemInput input : request.getItems()) {
                 order++;
-                BizTemplateItem item = new BizTemplateItem();
-                item.setTemplateId(template.getId());
-                item.setTemplateKey(input.getTemplateKey() == null ? "" : input.getTemplateKey().trim());
-                if (item.getTemplateKey().isEmpty()) {
+                String tplKey = input.getTemplateKey() == null ? "" : input.getTemplateKey().trim();
+                if (tplKey.isEmpty()) {
                     throw new BusinessException("成员 " + order + " 未选择配置模板");
                 }
+                // 成员引用的配置模板必须存在（原先只存 key 不校验，下发时才发现模板已删）
+                Long cfgId = parseKey(tplKey);
+                Map<String, Object> cfg = cfgId == null ? null : templateResolver.findView(cfgId);
+                if (cfg == null) {
+                    throw new BusinessException(400, "成员 " + order + " 引用的配置模板不存在: " + tplKey);
+                }
+                // 成员入参按模板类型字段清单归一化：大小写兼容，拦截不支持的覆盖字段
+                String category = String.valueOf(cfg.get("category"));
+                Map<String, String> normalizedParams = normalizeOverrideKeys(category, input.getParams(), order);
+                BizTemplateItem item = new BizTemplateItem();
+                item.setTemplateId(template.getId());
+                item.setTemplateKey(tplKey);
                 item.setItemOrder(input.getItemOrder() == null ? order : input.getItemOrder());
                 item.setRemark(input.getRemark() == null ? "" : input.getRemark().trim());
-                item.setParams(writeParams(input.getParams() == null ? new HashMap<>() : input.getParams()));
+                item.setParams(writeParams(normalizedParams));
                 itemMapper.insert(item);
             }
         }
@@ -191,11 +207,68 @@ public class BizTemplateService {
         return view;
     }
 
+    /**
+     * 成员入参覆盖归一化：键名按模板类型字段清单做大小写兼容映射（存规范键），
+     * 不在清单内的字段直接报错，避免拼错字段名静默失效。
+     */
+    public static Map<String, String> normalizeOverrideKeys(String category, Map<String, String> raw, int order) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (raw == null || raw.isEmpty()) {
+            return out;
+        }
+        Map<String, String> allowedLower = canonicalFieldKeys(category);
+        for (Map.Entry<String, String> e : raw.entrySet()) {
+            if (e.getKey() == null || e.getKey().isBlank()) {
+                continue;
+            }
+            String k = e.getKey().trim();
+            String canonical = allowedLower.get(k.toLowerCase(Locale.ROOT));
+            if (canonical == null) {
+                throw new BusinessException(400, "成员 " + order + " 包含模板类型(" + category + ")不支持的覆盖字段: " + k);
+            }
+            if (e.getValue() == null) {
+                continue;
+            }
+            out.put(canonical, e.getValue());
+        }
+        return out;
+    }
+
+    /** 模板类型允许覆盖的字段清单：小写键 -> 规范键 */
+    public static Map<String, String> canonicalFieldKeys(String category) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (category == null) {
+            return map;
+        }
+        for (Map<String, Object> def : TemplateFieldDefs.FIELD_DEFS) {
+            if (!category.equalsIgnoreCase(String.valueOf(def.get("category")))) {
+                continue;
+            }
+            String key = String.valueOf(def.get("key"));
+            map.put(key.toLowerCase(Locale.ROOT), key);
+        }
+        return map;
+    }
+
     /** 删除业务模板 */
     @Transactional
     public void delete(Long id) {
         if (templateMapper.selectById(id) == null) {
             throw new BusinessException("业务模板不存在: " + id);
+        }
+        // 存在正在运行的整包执行时禁止删除，避免执行线程引用悬空
+        Long runningExecs = executionMapper.selectCount(new LambdaQueryWrapper<BizTemplateExecution>()
+                .eq(BizTemplateExecution::getTemplateId, id)
+                .eq(BizTemplateExecution::getStatus, "running"));
+        if (runningExecs != null && runningExecs > 0) {
+            throw new BusinessException(400, "该业务模板存在正在运行的整包执行，请等待完成后再删除");
+        }
+        // 存在未完结工单引用时禁止删除（工单参数 JSON 里带 bizTemplateId）
+        Long pendingOrders = worklistMapper.selectCount(new LambdaQueryWrapper<Worklist>()
+                .in(Worklist::getStatus, "build", "standby", "reserve", "sending", "running")
+                .like(Worklist::getParameters, "\"bizTemplateId\":\"" + id + "\""));
+        if (pendingOrders != null && pendingOrders > 0) {
+            throw new BusinessException(400, "该业务模板存在 " + pendingOrders + " 条未完结工单引用，请先处理后再删除");
         }
         itemMapper.delete(new LambdaQueryWrapper<BizTemplateItem>()
                 .eq(BizTemplateItem::getTemplateId, id));
@@ -257,7 +330,7 @@ public class BizTemplateService {
                 });
             }
         } catch (Exception e) {
-            log.warn("业务模板成员入参解析失败，已忽略: {}", e.getMessage());
+            Logs.warn(Logs.Module.BIZ, "业务模板成员入参解析失败，已忽略: {}", e.getMessage());
         }
         return params;
     }

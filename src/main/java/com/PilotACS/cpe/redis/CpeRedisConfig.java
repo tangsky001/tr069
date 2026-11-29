@@ -7,6 +7,7 @@
 package com.PilotACS.cpe.redis;
 
 import com.PilotACS.common.log.Logs;
+import io.lettuce.core.ClientOptions;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.data.redis.RedisProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -16,14 +17,17 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.connection.RedisPassword;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.listener.ChannelTopic;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
+import java.time.Duration;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Set;
 
 /** Redis 双库连接配置 */
@@ -47,17 +51,41 @@ public class CpeRedisConfig {
         return conf;
     }
 
-    /** DB0 主连接工厂 */
+    /** 命令超时上限取配置 timeout 与 maxTimeout 的较小值，断线时拒绝命令而非挂起 */
+    private LettuceClientConfiguration clientConfig(Duration maxTimeout) {
+        Duration configured = props.getTimeout() != null ? props.getTimeout() : Duration.ofSeconds(5);
+        Duration timeout = configured.compareTo(maxTimeout) > 0 ? maxTimeout : configured;
+        ClientOptions options = ClientOptions.builder()
+                .disconnectedBehavior(ClientOptions.DisconnectedBehavior.REJECT_COMMANDS)
+                .autoReconnect(true)
+                .build();
+        return LettuceClientConfiguration.builder()
+                .commandTimeout(timeout)
+                .clientOptions(options)
+                .build();
+    }
+
+    /** 过期监听/调度共用线程池 */
+    @Bean
+    public TaskScheduler taskScheduler() {
+        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(8);
+        scheduler.setThreadNamePrefix("pilotacs-sched-");
+        scheduler.setRemoveOnCancelPolicy(true);
+        return scheduler;
+    }
+
+    /** DB0 主连接工厂（命令超时上限 2s） */
     @Bean
     @Primary
     public RedisConnectionFactory redisConnectionFactory() {
-        return new LettuceConnectionFactory(standalone(0));
+        return new LettuceConnectionFactory(standalone(0), clientConfig(Duration.ofSeconds(2)));
     }
 
-    /** DB1 会话域连接工厂 */
+    /** DB1 会话域连接工厂（命令超时上限 1s） */
     @Bean
     public RedisConnectionFactory sessionRedisConnectionFactory() {
-        return new LettuceConnectionFactory(standalone(1));
+        return new LettuceConnectionFactory(standalone(1), clientConfig(Duration.ofSeconds(1)));
     }
 
     /** DB0 StringRedisTemplate */

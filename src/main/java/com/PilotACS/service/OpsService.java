@@ -38,6 +38,9 @@ public class OpsService {
     private final DataSource dataSource;
     private final StringRedisTemplate redisTemplate;
 
+    /** git.properties 缓存，避免每次请求重复读取 */
+    private volatile Properties cachedGitProps;
+
     public Map<String, List<Map<String, Object>>> environment() {
         Map<String, List<Map<String, Object>>> data = new LinkedHashMap<>();
         data.put("system", systemRows());
@@ -128,18 +131,31 @@ public class OpsService {
         rows.add(row("当前分支", git.getProperty("git.branch", "未知")));
         rows.add(row("提交标识", git.getProperty("git.commit.id.abbrev", "未知")));
         rows.add(row("构建时间", timeText));
-        rows.add(row("Git 地址", git.getProperty("git.remote.origin.url", "未知")));
+        rows.add(row("Git 地址", sanitizeUrl(git.getProperty("git.remote.origin.url", "未知"))));
         return rows;
     }
 
-    /** 读取 git.properties */
+    /** 脱敏 Git 地址中的账号凭证（如 https://user:pass@host） */
+    private static String sanitizeUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return "未知";
+        }
+        return url.replaceFirst("(https?://)[^/@\\s]+@", "$1");
+    }
+
+    /** 读取 git.properties（带缓存） */
     private Properties gitProperties() {
+        Properties cached = cachedGitProps;
+        if (cached != null) {
+            return cached;
+        }
         Properties props = new Properties();
         try (InputStream in = new ClassPathResource("git.properties").getInputStream()) {
             props.load(in);
         } catch (Exception e) {
             Logs.debug(Logs.Module.OPS, "git.properties 不存在", "原因", e.getMessage());
         }
+        cachedGitProps = props;
         return props;
     }
 

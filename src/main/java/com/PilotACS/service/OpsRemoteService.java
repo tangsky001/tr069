@@ -19,7 +19,6 @@ import com.PilotACS.mapper.OpsRemoteConfigMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -34,7 +33,6 @@ import java.util.Map;
 import java.util.UUID;
 
 /** 装维 APP 远程运维配置服务 */
-@Slf4j
 @Service
 @RequiredArgsConstructor
 public class OpsRemoteService {

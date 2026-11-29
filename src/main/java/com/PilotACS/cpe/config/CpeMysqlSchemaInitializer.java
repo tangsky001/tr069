@@ -37,8 +37,6 @@ public class CpeMysqlSchemaInitializer implements InitializingBean {
                 `cwmp_version`          VARCHAR(16)  DEFAULT NULL COMMENT 'CWMP 版本',
                 `connection_request_url` VARCHAR(255) DEFAULT NULL COMMENT '反向连接地址',
                 `model_id`              BIGINT       DEFAULT NULL COMMENT '绑定的机型模板 id（template.pack）',
-                `adapted`               TINYINT      DEFAULT 0 COMMENT '1 已适配入库',
-                `adapted_from`          VARCHAR(64)  DEFAULT NULL COMMENT '适配来源设备 SN',
                 `status`                VARCHAR(16)  DEFAULT 'offline' COMMENT 'online/offline',
                 `last_inform_ms`        BIGINT       DEFAULT NULL COMMENT '最近 Inform 毫秒时间戳',
                 `last_boot_ms`          BIGINT       DEFAULT NULL COMMENT '最近 1 BOOT 毫秒时间戳',
@@ -49,10 +47,11 @@ public class CpeMysqlSchemaInitializer implements InitializingBean {
                 `last_diag_ms`          BIGINT       DEFAULT NULL COMMENT '最近 8 DIAGNOSTICS COMPLETE 毫秒时间戳',
                 `init_provisioned`      TINYINT      DEFAULT 0 COMMENT '1 首次上报已下发反向连接账密+周期上报',
                 `init_provisioned_at`   BIGINT       DEFAULT NULL COMMENT '首次下发毫秒时间戳',
+                `init_provisioned_sig`  VARCHAR(64)  DEFAULT NULL COMMENT '初始化下发配置摘要（配置变更自动重下发）',
                 `created_at`            BIGINT       DEFAULT NULL COMMENT '建档毫秒时间戳',
                 `updated_at`            BIGINT       DEFAULT NULL COMMENT '更新毫秒时间戳',
                 PRIMARY KEY (`sn`),
-                KEY `idx_cpe_dev_status` (`status`),
+                KEY `idx_cpe_dev_status_inform` (`status`, `last_inform_ms`),
                 KEY `idx_cpe_dev_inform` (`last_inform_ms`)
             ) ENGINE = InnoDB COMMENT '光猫台账（CWMP/TR-069）';
             """,
@@ -62,7 +61,7 @@ public class CpeMysqlSchemaInitializer implements InitializingBean {
                 `task_no`        VARCHAR(40) DEFAULT NULL COMMENT '任务编号',
                 `sn`             VARCHAR(64) NOT NULL COMMENT '设备序列号',
                 `type`           VARCHAR(40) NOT NULL COMMENT '任务类型 Reboot/GPV/SPV/RefreshBusiness 等',
-                `params_json`    TEXT        COMMENT '任务参数 JSON',
+                `params_json`    MEDIUMTEXT  COMMENT '任务简短中文摘要（不落原始节点大 JSON）',
                 `status`         VARCHAR(16) DEFAULT 'queued' COMMENT 'queued/running/success/fail',
                 `fault_code`     VARCHAR(16) DEFAULT NULL COMMENT 'TR-069 FaultCode',
                 `fault_string`   VARCHAR(255) DEFAULT NULL COMMENT '失败详情',
@@ -73,7 +72,9 @@ public class CpeMysqlSchemaInitializer implements InitializingBean {
                 `finished_at`    BIGINT      DEFAULT NULL COMMENT '完成毫秒时间戳',
                 PRIMARY KEY (`id`),
                 KEY `uk_cpe_task_no` (`task_no`),
-                KEY `idx_cpe_task_sn` (`sn`, `status`)
+                KEY `idx_cpe_task_sn` (`sn`, `status`),
+                KEY `idx_cpe_task_status_started` (`status`, `started_at`),
+                KEY `idx_cpe_task_cleanup` (`created_by`, `status`, `finished_at`)
             ) ENGINE = InnoDB COMMENT '光猫下发任务（CWMP/TR-069）';
             """,
             """
@@ -100,7 +101,9 @@ public class CpeMysqlSchemaInitializer implements InitializingBean {
                 jdbcTemplate.execute(sql);
             }
             ensureColumns();
+            ensureIndexes();
             upgradeTaskParamJson();
+            cleanupLegacySystemProbes();
             Logs.info(Logs.Module.CPE, "MySQL 台账/任务表就绪", "表", "cpe_device/cpe_task");
         } catch (Exception e) {
             Logs.error(Logs.Module.CPE, "光猫台账表自动建表失败，请手工执行 sql/mysql.sql", e);
@@ -115,6 +118,9 @@ public class CpeMysqlSchemaInitializer implements InitializingBean {
         addColumnIfMissing("init_provisioned_at",
                 "ALTER TABLE `cpe_device` ADD COLUMN `init_provisioned_at` BIGINT DEFAULT NULL "
                         + "COMMENT '首次下发毫秒时间戳'");
+        addColumnIfMissing("init_provisioned_sig",
+                "ALTER TABLE `cpe_device` ADD COLUMN `init_provisioned_sig` VARCHAR(64) DEFAULT NULL "
+                        + "COMMENT '初始化下发配置摘要（配置变更自动重下发）'");
         addColumnIfMissing("last_periodic_ms",
                 "ALTER TABLE `cpe_device` ADD COLUMN `last_periodic_ms` BIGINT DEFAULT NULL "
                         + "COMMENT '最近 2 PERIODIC 毫秒时间戳'");
@@ -139,6 +145,48 @@ public class CpeMysqlSchemaInitializer implements InitializingBean {
             jdbcTemplate.execute("ALTER TABLE `cpe_task` MODIFY `params_json` MEDIUMTEXT "
                     + "COMMENT '任务参数 JSON（业务刷新的叶子清单可能很大）'");
             Logs.info(Logs.Module.CPE, "cpe_task.params_json 扩容为 MEDIUMTEXT");
+        }
+    }
+
+    /** 老库幂等补建高频索引，并清理冗余旧索引 */
+    private void ensureIndexes() {
+        addIndexIfMissing("cpe_task", "idx_cpe_task_status_started",
+                "ALTER TABLE `cpe_task` ADD INDEX `idx_cpe_task_status_started` (`status`, `started_at`)");
+        addIndexIfMissing("cpe_task", "idx_cpe_task_cleanup",
+                "ALTER TABLE `cpe_task` ADD INDEX `idx_cpe_task_cleanup` (`created_by`, `status`, `finished_at`)");
+        addIndexIfMissing("cpe_device", "idx_cpe_dev_status_inform",
+                "ALTER TABLE `cpe_device` ADD INDEX `idx_cpe_dev_status_inform` (`status`, `last_inform_ms`)");
+        if (hasIndex("cpe_device", "idx_cpe_dev_status_inform") && hasIndex("cpe_device", "idx_cpe_dev_status")) {
+            jdbcTemplate.execute("ALTER TABLE `cpe_device` DROP INDEX `idx_cpe_dev_status`");
+            Logs.info(Logs.Module.CPE, "清理冗余旧索引", "表", "cpe_device", "索引", "idx_cpe_dev_status");
+        }
+    }
+
+    private boolean hasIndex(String table, String index) {
+        Integer n = jdbcTemplate.queryForObject("""
+                SELECT COUNT(*) FROM information_schema.STATISTICS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?
+                """, Integer.class, table, index);
+        return n != null && n > 0;
+    }
+
+    private void addIndexIfMissing(String table, String index, String ddl) {
+        if (!hasIndex(table, index)) {
+            jdbcTemplate.execute(ddl);
+            Logs.info(Logs.Module.CPE, "补建高频索引", "表", table, "索引", index);
+        }
+    }
+
+    /** 自动清理历史遗留的后台排队探测任务（已升级为会话内瞬态执行） */
+    private void cleanupLegacySystemProbes() {
+        long now = System.currentTimeMillis();
+        int n = jdbcTemplate.update("""
+                UPDATE cpe_task SET status='fail', fault_code='cancel',
+                    fault_string='后台自动探测已升级为会话内瞬态执行，自动清理历史排队探测', finished_at=?
+                WHERE type='AdaptProbe' AND created_by='system-isp-detect' AND status IN ('queued','running')
+                """, now);
+        if (n > 0) {
+            Logs.info(Logs.Module.CPE, "已自动清理历史遗留的后台排队探测任务", "条数", n);
         }
     }
 
