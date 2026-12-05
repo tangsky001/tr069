@@ -145,44 +145,6 @@ export function fetchDeviceActiveTasks(sns) {
 }
 
 /**
- * 批量机型适配状态：以 SQLite 模板库里的适配结果为准（下发查的也是它）。
- * 返回 sn -> { adapted, adaptedFrom, templateLibId, configPath, isp, productClass, ... }
- */
-export function fetchAdaptStatus(sns) {
-  return request({
-    url: '/models/adapt-status',
-    method: 'get',
-    params: { sns: sns.join(',') }
-  })
-}
-
-/**
- * 机型适配能力测试：向光猫下发采集 RPC，解析实测能力并与申报比对。
- * data: { isp, lanPorts, lanSpeed, sipCount, wifiSpec }
- * 后端要等光猫回参数树（默认最长 120s）+ 逐组试探下发，全局 5s 超时必须放开。
- */
-export function testAdaptation(sn, data) {
-  return request({
-    url: '/device/' + encodeURIComponent(sn) + '/adaptation/test',
-    method: 'post',
-    data,
-    timeout: 300000
-  })
-}
-
-/**
- * 机型适配入库：测试通过后导出型号能力树 XML 并写 cpe_model。
- */
-export function saveAdaptation(sn, data) {
-  return request({
-    url: '/device/' + encodeURIComponent(sn) + '/adaptation/save',
-    method: 'post',
-    data,
-    timeout: 60000
-  })
-}
-
-/**
  * 重新采集：向在线设备下发 GetParameterValues 刷新业务参数后再回库读。
  * 后端 collectStatus：success / timeout / fail / empty。
  *
@@ -193,7 +155,8 @@ export function collectDeviceBusiness(sn) {
   return request({
     url: '/device/' + encodeURIComponent(sn) + '/business/collect',
     method: 'post',
-    timeout: 60000
+    // 后端 collect-timeout-seconds=120s，留余量给设备慢回；此前 60s 前端先超时报错
+    timeout: 300000
   })
 }
 
@@ -251,6 +214,31 @@ export function fetchTelnetCredentials(sn) {
   return request({
     url: '/device/' + encodeURIComponent(sn) + '/telnet/credentials',
     method: 'get',
+    timeout: 120000
+  })
+}
+
+/**
+ * 单条修改指定 WAN 连接（不删除其他 WAN，不初始化设备；端口绑定自动跨 WAN 互斥解绑）。
+ * data: { path, vlanId, vlanPriority, serviceList, bindPorts, ipProtocol, natEnabled, mtu, multicastVlan, username, password, externalIp, subnetMask, defaultGateway, enabled }
+ */
+export function updateDeviceWan(sn, data) {
+  return request({
+    url: '/device/' + encodeURIComponent(sn) + '/wan/update',
+    method: 'post',
+    data,
+    timeout: 120000
+  })
+}
+
+/**
+ * 单条删除指定 WAN 连接（后端强制保护 TR069 管理通道，禁止误删）。
+ */
+export function deleteDeviceWan(sn, path) {
+  return request({
+    url: '/device/' + encodeURIComponent(sn) + '/wan/delete',
+    method: 'post',
+    data: { path },
     timeout: 120000
   })
 }
@@ -325,16 +313,5 @@ export function setDeviceParams(sn, items) {
     url: '/device/' + encodeURIComponent(sn) + '/params/set',
     method: 'post',
     data: { items }
-  })
-}
-
-/**
- * 机型能力申报的候选值（运营商 / 网口数量 / 网口速率 / WIFI 规格）。
- * 取值口径由后端定义，页面下拉直接用这些候选，不再自己写一份。
- */
-export function fetchCapabilityOptions() {
-  return request({
-    url: '/models/capability-options',
-    method: 'get'
   })
 }

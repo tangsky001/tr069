@@ -39,11 +39,33 @@
     <template v-if="wanItems.length">
       <el-card v-for="item in wanItems" :key="item.path" shadow="never" class="wan-card">
         <div slot="header" class="wan-head">
-          <span class="wan-name">WAN - {{ item.title }}</span>
-          <span :class="item.up ? 'status-ok' : 'status-bad'">
-            <i :class="item.up ? 'el-icon-success' : 'el-icon-error'" />
-            {{ item.uptimeText }}
-          </span>
+          <div class="wan-head-left">
+            <span class="wan-name">WAN - {{ item.title }}</span>
+            <span :class="item.up ? 'status-ok' : 'status-bad'">
+              <i :class="item.up ? 'el-icon-success' : 'el-icon-error'" />
+              {{ item.uptimeText }}
+            </span>
+          </div>
+          <div v-if="isTr069Wan(item)" class="wan-head-actions">
+            <el-tag size="mini" type="warning">TR069 保护</el-tag>
+          </div>
+          <div v-else-if="canDeviceManage" class="wan-head-actions">
+            <el-button
+              type="text"
+              size="mini"
+              icon="el-icon-edit"
+              :disabled="wanOperatingPath === item.path"
+              @click="openWanEdit(item)"
+            >修改</el-button>
+            <el-button
+              type="text"
+              size="mini"
+              icon="el-icon-delete"
+              class="wan-del-btn"
+              :loading="wanOperatingPath === item.path"
+              @click="confirmDeleteWan(item)"
+            >删除</el-button>
+          </div>
         </div>
         <div class="wan-body">
           <div class="wan-row">
@@ -53,6 +75,7 @@
               <el-tag v-if="item.ipProtocol" size="mini" :type="ipTagType(item.ipProtocol)">
                 {{ item.ipProtocol }}
               </el-tag>
+              <el-tag v-if="item.addrType" size="mini" type="info">{{ item.addrType }}</el-tag>
               <el-tag v-if="item.natEnabled" size="mini">NAT</el-tag>
               <el-tag v-if="item.mtu" size="mini">MTU/{{ item.mtu }}</el-tag>
             </span>
@@ -71,7 +94,7 @@
           </div>
           <div class="wan-row">
             <span class="k">VLAN ID:</span>
-            <span class="v v-strong">{{ show(item.params.VLANIDMark) }}</span>
+            <span class="v v-strong">{{ show(item.vlanId) }}</span>
           </div>
           <div class="wan-row">
             <span class="k">IP地址/子网掩码:</span>
@@ -122,7 +145,9 @@
     />
 
     <!-- ============ LAN 网口卡片 ============ -->
-    <div class="section-title">LAN 网口（{{ lanItems.length }}）</div>
+    <div class="section-title">
+      LAN 网口（已插线 {{ clientStats.lanPortCount }}/{{ lanItems.length }}<template v-if="clientStats.lanHostCount > 0">，有线终端 {{ clientStats.lanHostCount }} 台</template>）
+    </div>
     <div v-if="lanItems.length" class="lan-bar">
       <div
         v-for="item in lanItems"
@@ -137,7 +162,7 @@
           <line x1="12" y1="8" x2="12" y2="4" stroke="currentColor" stroke-width="1.5" />
           <line x1="17" y1="8" x2="17" y2="4" stroke="currentColor" stroke-width="1.5" />
         </svg>
-        <div class="lan-label">LAN{{ item.instance }}</div>
+        <div class="lan-label">{{ item.name || ('LAN' + item.instance) }}</div>
         <div class="lan-status">{{ item.connected ? '已连接' : '未连接' }}</div>
       </div>
     </div>
@@ -149,7 +174,7 @@
 
     <!-- ============ WLAN 卡片：按频段分成 2.4G / 5.8G 上下两行 ============ -->
     <template v-if="wifiItems.length">
-      <div class="section-title">WLAN（{{ wifiItems.length }}）</div>
+      <div class="section-title">WLAN（{{ wifiItems.length }} 个 SSID，共 {{ clientStats.wifiCount }} 终端）</div>
       <div class="wifi-band-row">
         <span class="wifi-band-label">2.4G:</span>
         <div class="wifi-bar">
@@ -157,7 +182,7 @@
             <div v-for="item in wifi24Items" :key="item.path" class="wifi-chip">
               <span class="wifi-ssid">{{ show(item.ssid) }}</span>
               <i v-if="item.encrypted" class="el-icon-lock" />
-              <span class="wifi-clients">{{ show(item.params.TotalAssociations, '0') }} 终端</span>
+              <span class="wifi-clients">{{ wifiClientCount(item) }} 终端</span>
               <span :class="item.up ? 'status-ok' : 'status-bad'">{{ item.statusText }}</span>
             </div>
           </template>
@@ -171,7 +196,7 @@
             <div v-for="item in wifi58Items" :key="item.path" class="wifi-chip">
               <span class="wifi-ssid">{{ show(item.ssid) }}</span>
               <i v-if="item.encrypted" class="el-icon-lock" />
-              <span class="wifi-clients">{{ show(item.params.TotalAssociations, '0') }} 终端</span>
+              <span class="wifi-clients">{{ wifiClientCount(item) }} 终端</span>
               <span :class="item.up ? 'status-ok' : 'status-bad'">{{ item.statusText }}</span>
             </div>
           </template>
@@ -180,23 +205,139 @@
       </div>
     </template>
 
+    <!-- ============ 下挂在线终端明细（Hosts 表） ============ -->
+    <template v-if="hostItems.length">
+      <div class="section-title">
+        下挂在线终端（共 {{ hostItems.length }} 台：WiFi {{ hostWifiCount }} / LAN {{ hostLanCount }}）
+      </div>
+      <el-table :data="hostItems" size="mini" border class="host-table">
+        <el-table-column label="接入方式" width="128">
+          <template slot-scope="{ row }">
+            <el-tag size="mini" :type="row.type === 'wifi' ? 'success' : (row.type === 'lan' ? 'primary' : 'info')">
+              {{ row.type === 'wifi' ? 'WiFi' : (row.type === 'lan' ? 'LAN' : '其他') }}
+            </el-tag>
+            <span class="host-port">{{ row.portLabel || '-' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="hostName" label="终端名称" min-width="120" show-overflow-tooltip>
+          <template slot-scope="{ row }">{{ row.hostName || '-' }}</template>
+        </el-table-column>
+        <el-table-column prop="ip" label="IP 地址" width="126">
+          <template slot-scope="{ row }">{{ row.ip || '-' }}</template>
+        </el-table-column>
+        <el-table-column prop="mac" label="MAC 地址" width="145">
+          <template slot-scope="{ row }">{{ row.mac || '-' }}</template>
+        </el-table-column>
+      </el-table>
+    </template>
+    <div v-else-if="clientStats.lanPortCount > 0 && !clientStats.hostTableAvailable" class="host-bridge-tip">
+      当前设备未上报 Hosts 终端表（纯桥接口或固件未开放），LAN 连接数按物理插线网口统计。
+    </div>
+
     <!-- ============ SIP 卡片 ============ -->
     <template v-if="sipItems.length">
       <div class="section-title">SIP 语音（{{ sipItems.length }}）</div>
       <div class="wifi-bar">
         <div v-for="item in sipItems" :key="item.path" class="wifi-chip">
           <i :class="item.registered ? 'el-icon-phone status-ok' : 'el-icon-phone-outline status-bad'" />
-          <span class="wifi-ssid">{{ item.number }}</span>
-          <span :class="item.registered ? 'status-ok' : 'status-bad'">{{ item.statusText }}</span>
-          <span class="wifi-clients">{{ item.server }}</span>
+          <span class="wifi-ssid">{{ show(item.number) }}</span>
+          <span :class="item.registered ? 'status-ok' : 'status-bad'">{{ show(item.statusText) }}</span>
+          <span class="wifi-clients">{{ show(item.server) }}</span>
         </div>
       </div>
     </template>
+
+    <!-- 单条 WAN 连接修改弹窗：就地修改，不影响其他 WAN，端口绑定自动跨 WAN 互斥解绑 -->
+    <el-dialog
+      :title="'修改 WAN 连接 - ' + wanEditForm.title"
+      :visible.sync="wanEditVisible"
+      width="620px"
+      top="6vh"
+      append-to-body
+    >
+      <el-form label-width="110px" size="small">
+        <el-form-item label="连接路径">
+          <span class="sn-text">{{ wanEditForm.path }}</span>
+        </el-form-item>
+        <el-form-item label="启用状态">
+          <el-switch v-model="wanEditForm.enabled" active-text="启用" inactive-text="停用" />
+        </el-form-item>
+        <el-form-item label="业务模式">
+          <el-select v-model="wanEditForm.serviceList" filterable allow-create placeholder="选择或输入业务模式" style="width:100%">
+            <el-option label="INTERNET" value="INTERNET" />
+            <el-option label="IPTV" value="IPTV" />
+            <el-option label="VOIP" value="VOIP" />
+            <el-option label="OTHER" value="OTHER" />
+            <el-option label="INTERNET,IPTV" value="INTERNET,IPTV" />
+            <el-option label="INTERNET,VOIP" value="INTERNET,VOIP" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="VLAN ID">
+          <el-input v-model="wanEditForm.vlanId" placeholder="1~4094，填 0 或留空表示无 VLAN" />
+        </el-form-item>
+        <el-form-item label="802.1p 优先级">
+          <el-input v-model="wanEditForm.vlanPriority" placeholder="0~7，留空表示不修改" />
+        </el-form-item>
+        <el-form-item label="绑定端口">
+          <el-checkbox-group v-model="wanEditForm.bindPorts" :disabled="wanEditInitial.bindPortsLocked">
+            <div class="wan-bind-group">
+              <span class="wan-bind-label">LAN</span>
+              <el-checkbox v-for="n in 8" :key="'LAN' + n" :label="'LAN' + n" />
+            </div>
+            <div class="wan-bind-group">
+              <span class="wan-bind-label">SSID</span>
+              <el-checkbox v-for="n in 8" :key="'SSID' + n" :label="'SSID' + n" />
+            </div>
+          </el-checkbox-group>
+          <div v-if="wanEditInitial.bindPortsLocked" class="wan-bind-hint">该连接存在无法识别的绑定，暂不支持在此修改端口</div>
+        </el-form-item>
+        <el-form-item label="IP 协议">
+          <el-select v-model="wanEditForm.ipProtocol" clearable placeholder="不修改" style="width:100%">
+            <el-option label="IPv4" value="IPv4" />
+            <el-option label="IPv6" value="IPv6" />
+            <el-option label="IPv4/IPv6" value="IPv4/IPv6" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="!wanEditForm.bridge" label="开启 NAT">
+          <el-switch v-model="wanEditForm.natEnabled" active-text="开启" inactive-text="关闭" />
+        </el-form-item>
+        <el-form-item label="MTU / MRU">
+          <el-input v-model="wanEditForm.mtu" placeholder="如 1500 或 1492，留空表示不修改" />
+        </el-form-item>
+        <el-form-item label="组播 VLAN">
+          <el-input v-model="wanEditForm.multicastVlan" placeholder="留空或 0 表示不启用组播 VLAN" />
+        </el-form-item>
+        <template v-if="wanEditForm.isPppoe">
+          <el-form-item label="拨号账号">
+            <el-input v-model="wanEditForm.username" placeholder="留空表示不修改" />
+          </el-form-item>
+          <el-form-item label="新拨号密码">
+            <el-input v-model="wanEditForm.password" type="password" show-password placeholder="留空表示不修改原密码" />
+          </el-form-item>
+        </template>
+        <template v-if="!wanEditForm.bridge && !wanEditForm.isPppoe && wanEditForm.isStatic">
+          <el-form-item label="静态 IP">
+            <el-input v-model="wanEditForm.externalIp" placeholder="留空表示不修改" />
+          </el-form-item>
+          <el-form-item label="子网掩码">
+            <el-input v-model="wanEditForm.subnetMask" placeholder="如 255.255.255.0" />
+          </el-form-item>
+          <el-form-item label="默认网关">
+            <el-input v-model="wanEditForm.defaultGateway" placeholder="留空表示不修改" />
+          </el-form-item>
+        </template>
+      </el-form>
+      <span slot="footer">
+        <el-button @click="wanEditVisible = false">取消</el-button>
+        <el-button type="primary" :loading="wanEditSubmitting" @click="submitWanEdit">下发修改</el-button>
+      </span>
+    </el-dialog>
   </div>
 </template>
 
 <script>
-import { fetchDeviceBusiness, collectDeviceBusiness, pingDiagnostics } from '@/api/device'
+import { fetchDeviceBusiness, collectDeviceBusiness, pingDiagnostics, updateDeviceWan, deleteDeviceWan } from '@/api/device'
+import { buildWanUpdatePayload, parseWanBindings } from '@/utils/wanEditPayload'
 
 // 后端每 5 分钟自动刷新一次 LAN 网口状态，这里按 1 分钟回读业务快照：
 // 页面开着就能看到网口插拔变化，不必手动点「重新采集」
@@ -210,13 +351,42 @@ export default {
   data() {
     return {
       loading: false,
+      loadSeq: 0,
       collecting: false,
       summary: {},
       pingingPath: '',
+      wanOperatingPath: '',
+      wanEditVisible: false,
+      wanEditSubmitting: false,
+      wanEditInitial: {},
+      wanEditForm: {
+        path: '',
+        title: '',
+        bridge: false,
+        isPppoe: false,
+        isStatic: false,
+        enabled: true,
+        serviceList: '',
+        vlanId: '',
+        vlanPriority: '',
+        bindPorts: [],
+        ipProtocol: '',
+        natEnabled: true,
+        mtu: '',
+        multicastVlan: '',
+        username: '',
+        password: '',
+        externalIp: '',
+        subnetMask: '',
+        defaultGateway: ''
+      },
       refreshTimer: null
     }
   },
   computed: {
+    canDeviceManage() {
+      return typeof this.$has === 'function' ? this.$has('device:update') : false
+    },
     wanItems() { return this.summary.wan || [] },
     // 详情页保留设备全部 WiFi 能力：启用的、未启用的都列出来，不做过滤
     wifiItems() { return this.summary.wifi || [] },
@@ -228,18 +398,54 @@ export default {
       return this.wifiItems.filter(item => item.band === '5.8G')
     },
     lanItems() { return this.summary.lan || [] },
+    hostItems() { return this.summary.hosts || [] },
+    hostWifiCount() { return this.hostItems.filter(h => h.type === 'wifi').length },
+    hostLanCount() { return this.hostItems.filter(h => h.type === 'lan').length },
+    clientStats() {
+      const s = this.summary.clientStats
+      if (s && typeof s === 'object') {
+        return {
+          wifiCount: Number(s.wifiCount) || 0,
+          lanHostCount: Number(s.lanHostCount) || 0,
+          lanPortCount: Number(s.lanPortCount) || 0,
+          lanTotalPorts: Number(s.lanTotalPorts) || this.lanItems.length,
+          lanCount: Number(s.lanCount) || 0,
+          hostTableAvailable: Boolean(s.hostTableAvailable),
+          lanModeHint: s.lanModeHint || 'ports'
+        }
+      }
+      const wifiCount = this.wifiItems.reduce((acc, w) => acc + this.wifiClientCount(w), 0)
+      const lanPortCount = this.lanItems.filter(l => l.connected).length
+      return {
+        wifiCount,
+        lanHostCount: 0,
+        lanPortCount,
+        lanTotalPorts: this.lanItems.length,
+        lanCount: lanPortCount,
+        hostTableAvailable: false,
+        lanModeHint: 'ports'
+      }
+    },
+    clientSummaryText() {
+      const c = this.clientStats
+      const lanDetail = c.lanHostCount > 0
+        ? `LAN ${c.lanCount} 台（网口插线 ${c.lanPortCount}/${c.lanTotalPorts}）`
+        : `LAN ${c.lanCount} 口（已插线 ${c.lanPortCount}/${c.lanTotalPorts}）`
+      return `WiFi ${c.wifiCount} 台 / ${lanDetail}`
+    },
     sipItems() { return this.summary.sip || [] },
     devTitle() {
       // OUI 前 6 位 + SN 由后端拼好，前端不再自己切片
       return this.summary.title || this.sn
     },
     deviceRows() {
-      // 按参考图顺序：运行时长 / 注册时间 / 最近上报 / 上报 IP
+      // 按参考图顺序：运行时长 / 注册时间 / 最近上报 / 上报 IP / 连接终端
       return [
         { label: '运行时长', value: this.summary.uptimeText || '-', strong: false },
         { label: '注册时间', value: this.formatTs(this.summary.registerTime), strong: false },
         { label: '最近上报', value: this.formatTs(this.summary.lastContactTime), strong: false },
-        { label: '上报IP', value: this.summary.ip || '-', strong: true }
+        { label: '上报IP', value: this.summary.ip || '-', strong: true },
+        { label: '连接终端', value: this.clientSummaryText, strong: true }
       ]
     },
     message() {
@@ -259,16 +465,23 @@ export default {
       return map[this.summary.collectStatus] || 'info'
     }
   },
+  watch: {
+    sn() {
+      this.summary = {}
+      this.load()
+    }
+  },
   created() {
     this.load()
     // 页面不可见时不回读，省掉无意义请求；切回来下一轮自动补上
     this.refreshTimer = setInterval(() => {
-      if (!document.hidden) {
+      if (!document.hidden && !this.loading && !this.collecting) {
         this.reload()
       }
     }, AUTO_REFRESH_MS)
   },
   beforeDestroy() {
+    this.loadSeq++
     if (this.refreshTimer) {
       clearInterval(this.refreshTimer)
       this.refreshTimer = null
@@ -281,12 +494,119 @@ export default {
       if (protocol === 'IPv4+IPv6') return 'info'
       return 'success'
     },
+    isTr069Wan(item) {
+      if (!item) return false
+      const svc = String(item.service || '').toUpperCase()
+      const title = String(item.title || '').toUpperCase()
+      return svc.includes('TR069') || title.includes('TR069')
+    },
+    openWanEdit(item) {
+      const params = (item && item.params) || {}
+      const { bindPorts, bindPortsLocked } = parseWanBindings(item && item.bindPorts)
+      const path = String((item && item.path) || '')
+      const isPppoe = path.includes('WANPPPConnection.') || String((item && item.connMode) || '').toUpperCase() === 'PPP'
+      const addrType = String((item && item.addrType) || '').toUpperCase()
+      const rawProto = String((item && item.ipProtocol) || '')
+      const ipProtocol = rawProto === 'IPv4+IPv6' ? 'IPv4/IPv6' : rawProto
+      const rawMv = params.X_CMCC_MulticastVlan || params.X_CT_COM_MulticastVlan || params['X_CT-COM_MulticastVlan'] ||
+        params['X_CU-COM_MulticastVlan'] || params.X_HW_MultiCastVLAN || params.MulticastVlan || ''
+      const mvStr = String(rawMv || '').trim()
+      const multicastVlan = (!mvStr || mvStr === '-1' || mvStr === '4294967295') ? '' : mvStr
+      const enRaw = params.Enable
+      const enabled = enRaw === undefined ? true : (String(enRaw) === '1' || String(enRaw).toLowerCase() === 'true')
+      this.wanEditForm = {
+        path,
+        title: (item && item.title) || path,
+        bridge: !!(item && item.bridge),
+        isPppoe,
+        isStatic: addrType === 'STATIC',
+        enabled,
+        serviceList: (item && item.service) || '',
+        vlanId: (item && item.vlanId && item.vlanId !== '-1') ? String(item.vlanId) : '',
+        vlanPriority: '',
+        bindPorts,
+        ipProtocol,
+        natEnabled: item && item.natEnabled !== undefined ? !!item.natEnabled : !item.bridge,
+        mtu: item && item.mtu ? String(item.mtu) : '',
+        multicastVlan,
+        username: params.Username || params.UserName || '',
+        password: '',
+        externalIp: addrType === 'STATIC' ? (params.ExternalIPAddress || '') : '',
+        subnetMask: addrType === 'STATIC' ? (params.SubnetMask || '') : '',
+        defaultGateway: addrType === 'STATIC' ? (params.DefaultGateway || '') : ''
+      }
+      this.wanEditInitial = { ...this.wanEditForm, bindPorts: [...bindPorts], bindPortsLocked }
+      this.wanEditVisible = true
+    },
+    async submitWanEdit() {
+      const f = this.wanEditForm
+      if (!this.sn || !f.path) return
+      const payload = buildWanUpdatePayload(this.wanEditInitial, f)
+      if (Object.keys(payload).length === 1) {
+        this.$message.info('未修改任何内容')
+        return
+      }
+      this.wanEditSubmitting = true
+      try {
+        const res = await updateDeviceWan(this.sn, payload)
+        const d = (res && res.data) || {}
+        if (d.success === false) {
+          this.$message.error('修改失败：' + (d.error || '设备拒绝参数下发'))
+          return
+        }
+        this.$message.success('WAN 连接修改成功')
+        this.wanEditVisible = false
+        await this.reload()
+        this.refreshLive()
+      } catch (e) {
+        this.$message.error('修改失败：' + ((e && e.message) || ''))
+      } finally {
+        this.wanEditSubmitting = false
+      }
+    },
+    confirmDeleteWan(item) {
+      if (!this.sn || !item || !item.path) return
+      if (this.isTr069Wan(item)) {
+        this.$message.warning('TR069 管理通道不可删除')
+        return
+      }
+      this.$confirm('确认删除 WAN 连接「' + (item.title || item.path) + '」？删除后不影响其他 WAN 连接。', '删除 WAN 连接', {
+        type: 'warning'
+      }).then(async() => {
+        this.wanOperatingPath = item.path
+        try {
+          const res = await deleteDeviceWan(this.sn, item.path)
+          const d = (res && res.data) || {}
+          if (d.success === false) {
+            this.$message.error('删除失败：' + (d.error || '设备拒绝删除'))
+            return
+          }
+          this.$message.success('已删除 WAN 连接「' + (item.title || item.path) + '」')
+          await this.reload()
+          this.refreshLive()
+        } catch (e) {
+          this.$message.error('删除失败：' + ((e && e.message) || ''))
+        } finally {
+          this.wanOperatingPath = ''
+        }
+      }).catch(() => {})
+    },
     display(value) {
       return value === undefined || value === null || value === '' ? '-' : value
     },
     show(value, fallback) {
       const v = this.display(value)
       return v === '-' ? (fallback || '-') : v
+    },
+    wifiClientCount(item) {
+      if (!item) return 0
+      if (item.clientCount !== undefined && item.clientCount !== null) {
+        const n = Number(item.clientCount)
+        return Number.isFinite(n) && n >= 0 ? n : 0
+      }
+      const raw = item.params && item.params.TotalAssociations
+      const n = Number(raw)
+      return Number.isFinite(n) && n >= 0 ? n : 0
     },
     // 诊断 = 下发 IPPing 诊断对象，设备执行后把结果写回诊断参数
     async doPing(item) {
@@ -309,21 +629,30 @@ export default {
       }
     },
     async load() {
+      const seq = ++this.loadSeq
+      const sn = this.sn
+      this.collecting = false
       this.loading = true
       try {
-        const res = await fetchDeviceBusiness(this.sn)
+        const res = await fetchDeviceBusiness(sn)
+        if (seq !== this.loadSeq || sn !== this.sn) return
         this.summary = res.data || {}
       } finally {
-        this.loading = false
+        if (seq === this.loadSeq && sn === this.sn) this.loading = false
       }
       // 打开面板即向设备要实时值：MySQL 只是设备离线后的兜底缓存，点开就要最新的
       // WAN/WIFI/SIP。在线时读回自动覆盖；离线/超时保持库内快照，页面不闪空
-      this.refreshLive()
+      if (seq === this.loadSeq && sn === this.sn) this.refreshLive()
     },
     // 实时读设备（含 WAN 实例盲探），失败静默——继续显示库内快照
     async refreshLive() {
+      const seq = ++this.loadSeq
+      const sn = this.sn
+      this.loading = false
+      this.collecting = false
       try {
-        const res = await collectDeviceBusiness(this.sn)
+        const res = await collectDeviceBusiness(sn)
+        if (seq !== this.loadSeq || sn !== this.sn) return
         if (res && res.data) {
           this.summary = res.data
         }
@@ -333,26 +662,36 @@ export default {
     },
     // 定时回读：不置 loading（避免整页闪一下），失败也不弹提示，下一轮继续
     async reload() {
+      const seq = ++this.loadSeq
+      const sn = this.sn
+      this.loading = false
+      this.collecting = false
       try {
-        const res = await fetchDeviceBusiness(this.sn)
+        const res = await fetchDeviceBusiness(sn)
+        if (seq !== this.loadSeq || sn !== this.sn) return
         this.summary = res.data || {}
       } catch (e) {
         // 静默失败：定时刷新不该打扰正在看页面的人
       }
     },
     async collect() {
+      const seq = ++this.loadSeq
+      const sn = this.sn
+      this.loading = false
       this.collecting = true
       try {
-        const res = await collectDeviceBusiness(this.sn)
+        const res = await collectDeviceBusiness(sn)
+        if (seq !== this.loadSeq || sn !== this.sn) return
         this.summary = res.data || {}
         if (this.summary.collectStatus === 'success') {
           this.$message.success('业务参数已刷新')
         }
         this.$emit('collected', this.summary)
       } catch (e) {
+        if (seq !== this.loadSeq || sn !== this.sn) return
         this.$message.error('采集失败：' + (e.message || ''))
       } finally {
-        this.collecting = false
+        if (seq === this.loadSeq && sn === this.sn) this.collecting = false
       }
     },
     formatTime(value) {
@@ -428,6 +767,43 @@ export default {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+}
+.wan-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.wan-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.wan-del-btn {
+  color: #f56c6c;
+}
+.sn-text {
+  font-family: monospace;
+  color: #606266;
+  word-break: break-all;
+}
+.wan-bind-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.wan-bind-label {
+  display: inline-block;
+  width: 38px;
+  color: #606266;
+  font-weight: 600;
+}
+.wan-bind-hint {
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.5;
 }
 .wan-name {
   font-weight: 600;
@@ -566,5 +942,18 @@ export default {
 .lan-status {
   font-size: 11px;
   margin-top: 2px;
+}
+.host-table {
+  margin-bottom: 8px;
+}
+.host-port {
+  margin-left: 6px;
+  font-size: 12px;
+  color: #606266;
+}
+.host-bridge-tip {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #909399;
 }
 </style>

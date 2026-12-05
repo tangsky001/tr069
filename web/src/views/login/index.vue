@@ -3,13 +3,13 @@
     <!-- 左侧品牌区：科技感光晕 + 网格背景，窄屏时让位给登录卡片 -->
     <div class="login-brand">
       <div class="brand-inner">
-        <div class="brand-badge">TR069 · CWMP</div>
-        <h1 class="brand-title">TR069 ACS 管理平台</h1>
+        <div class="brand-badge">TR069 · CWMP · Java开源版</div>
+        <h1 class="brand-title">TR069 ACS 管理平台（Java开源版）</h1>
         <p class="brand-sub">光猫远程管理与配置下发</p>
         <ul class="brand-points">
           <li><i class="el-icon-monitor" />设备接入 · 在线状态实时监控</li>
           <li><i class="el-icon-s-operation" />工单下发 · 执行结果全程跟踪</li>
-          <li><i class="el-icon-s-management" />型号适配 · 配置模板统一管理</li>
+          <li><i class="el-icon-s-management" />配置模板 · 批量业务统一管理</li>
         </ul>
       </div>
     </div>

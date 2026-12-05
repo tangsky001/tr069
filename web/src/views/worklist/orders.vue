@@ -51,7 +51,7 @@
             placeholder="全部"
             style="width: 180px"
           >
-            <el-option v-for="s in statusOptions" :key="s" :label="statusLabel(s)" :value="s" />
+            <el-option v-for="s in statusOptions" :key="s.code" :label="s.label" :value="s.code" />
           </el-select>
         </el-form-item>
         <el-form-item>
@@ -81,6 +81,11 @@
         </template>
       </el-table-column>
       <el-table-column label="工单名称" prop="worklistName" min-width="140" show-overflow-tooltip />
+      <el-table-column label="工单类型" width="105">
+        <template slot-scope="{ row }">
+          <el-tag :type="bizTypeLevel(row.bizType)" size="small" effect="plain">{{ bizTypeText(row.bizType) }}</el-tag>
+        </template>
+      </el-table-column>
       <el-table-column label="房间号" width="100">
         <template slot-scope="{ row }">
           <span>{{ row.roomNo || '-' }}</span>
@@ -166,17 +171,6 @@
         <el-form-item label="设备唯一标识" prop="sn">
           <el-input v-model="createForm.sn" clearable placeholder="SN 或 MAC 或 LOID" />
         </el-form-item>
-        <el-form-item label="分组">
-          <el-select
-            v-model="createForm.groupId"
-            filterable
-            clearable
-            placeholder="=== 选择分组 ==="
-            style="width: 100%"
-          >
-            <el-option v-for="g in groupOptions" :key="g.id" :label="g.name" :value="g.id" />
-          </el-select>
-        </el-form-item>
         <el-form-item label="房间号">
           <el-input v-model="createForm.roomNo" clearable placeholder="可选" />
         </el-form-item>
@@ -225,6 +219,7 @@
             <el-option label="复位下发工单" value="reset" />
             <el-option label="重启下发工单" value="reboot" />
           </el-select>
+          <div class="type-hint">{{ bizTypeHint(createForm.worklistType) }}</div>
         </el-form-item>
         <el-form-item label="扩展属性">
           <el-input v-model="createForm.extra" clearable placeholder="可选" />
@@ -329,8 +324,7 @@ export default {
       categories: [],
       bizTemplates: [],
       variables: [],
-      groupOptions: [],
-      createForm: { sn: '', groupId: '', roomNo: '', templateSel: '', values: {}, worklistType: 'normal', extra: '', remark: '', active: true },
+      createForm: { sn: '', roomNo: '', templateSel: '', values: {}, worklistType: 'normal', extra: '', remark: '', active: true },
       createRules: {
         sn: [{ required: true, message: '请输入设备唯一标识', trigger: 'blur' }],
         templateSel: [{ required: true, message: '请选择业务模板', trigger: 'change' }]
@@ -410,7 +404,7 @@ export default {
       this.resetCreateForm()
     },
     resetCreateForm() {
-      this.createForm = { sn: '', groupId: '', roomNo: '', templateSel: '', values: {}, worklistType: 'normal', extra: '', remark: '', active: true }
+      this.createForm = { sn: '', roomNo: '', templateSel: '', values: {}, worklistType: 'normal', extra: '', remark: '', active: true }
       this.variables = []
       if (this.$refs.createForm) {
         this.$refs.createForm.clearValidate()
@@ -438,7 +432,6 @@ export default {
       // 分组 / 房间号 / 工单类型 / 扩展属性 / 备注 / 激活先随 payload 提交，
       // 后端暂不识别的字段会被忽略，补齐后自动生效
       const extras = {
-        groupId: this.createForm.groupId || null,
         roomNo: this.createForm.roomNo || null,
         worklistType: this.createForm.worklistType,
         extra: this.createForm.extra || null,
@@ -541,19 +534,25 @@ export default {
       this.statuses = []
       this.load()
     },
-    statusLabel(status) {
-      // 下拉项中文跟随后端列表页同款对照；枚举没认出的原样展示
-      const map = {
-        build: '构建中', bind: '绑定中', reserve: '预约中', standby: '等待执行',
-        running: '执行中', sending: '下发中', success: '成功',
-        fail: '失败', failed: '失败', abnormal: '异常', expire: '已过期'
-      }
-      return map[status] || status
-    },
     execTimeText(row) {
       const start = row.timeExecStartText || row.timeInitText || '-'
       const end = row.timeExecFinishText || '-'
       return start + ' ~ ' + end
+    },
+    bizTypeText(type) {
+      if (type === 'reset') return '复位下发'
+      if (type === 'reboot') return '重启下发'
+      return '普通工单'
+    },
+    bizTypeLevel(type) {
+      if (type === 'reset') return 'warning'
+      if (type === 'reboot') return 'primary'
+      return 'info'
+    },
+    bizTypeHint(type) {
+      if (type === 'reset') return '首次下发后保持生效，光猫恢复出厂（0 BOOTSTRAP）上线时自动重新下发'
+      if (type === 'reboot') return '首次下发后保持生效，光猫外部重启（1 BOOT）或恢复出厂上线时自动重新下发'
+      return '一次性下发所选业务模板或配置模板，执行完成后不再自动重发'
     },
     async viewSteps(row) {
       try {
@@ -618,6 +617,12 @@ export default {
   margin-left: 12px;
   color: #909399;
   font-size: 12px;
+}
+.type-hint {
+  margin-top: 4px;
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.4;
 }
 .block-title {
   margin: 8px 0 4px;

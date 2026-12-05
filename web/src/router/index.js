@@ -167,6 +167,19 @@ export const constantRoutes = [
     }]
   },
 
+  // 资源拓扑：OLT → PON 口 → 光猫 的链路可视化（建设中，先上一级菜单）
+  {
+    path: '/topology',
+    component: Layout,
+    redirect: '/topology/index',
+    children: [{
+      path: 'index',
+      name: 'Topology',
+      component: () => import('@/views/topology/index'),
+      meta: { title: '资源拓扑', icon: 'el-icon-share' }
+    }]
+  },
+
   // 系统管理：用户与角色权限，没配权限的人看不到这条
   {
     path: '/system',
@@ -193,6 +206,18 @@ export const constantRoutes = [
         name: 'SystemLoginLogs',
         component: () => import('@/views/system/login-logs'),
         meta: { title: '登录日志', icon: 'el-icon-time', permission: 'system:view' }
+      },
+      {
+        path: 'oper-logs',
+        name: 'SystemOperLogs',
+        component: () => import('@/views/system/oper-logs'),
+        meta: { title: '操作日志', icon: 'el-icon-document', permission: 'system:view' }
+      },
+      {
+        path: 'realtime-logs',
+        name: 'SystemRealtimeLogs',
+        component: () => import('@/views/system/realtime-logs'),
+        meta: { title: '实时日志', icon: 'el-icon-cpu', permission: 'system:view' }
       },
       {
         path: 'ops',
