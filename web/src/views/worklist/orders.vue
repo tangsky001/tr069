@@ -183,7 +183,7 @@
             style="width: 100%"
             @change="onTemplateChange"
           >
-            <el-option-group label="业务模板">
+            <el-option-group v-if="bizTemplates.length" label="业务模板">
               <el-option
                 v-for="t in bizTemplates"
                 :key="'biz-' + t.id"
@@ -191,13 +191,16 @@
                 :value="'biz:' + t.id"
               />
             </el-option-group>
-            <el-option-group label="配置模板">
+            <el-option-group v-if="configTemplates.length" label="配置模板">
               <el-option
-                v-for="c in categories"
-                :key="'config-' + c.code"
-                :label="c.label"
-                :value="'config:' + c.code"
-              />
+                v-for="t in configTemplates"
+                :key="'cfg-' + t.id"
+                :label="t.groupName ? t.groupName + ' / ' + t.name : t.name"
+                :value="'cfg:' + t.id"
+              >
+                <span>{{ t.groupName ? t.groupName + ' / ' + t.name : t.name }}</span>
+                <span class="option-hint">{{ t.categoryLabel || t.category }}</span>
+              </el-option>
             </el-option-group>
           </el-select>
         </el-form-item>
@@ -288,8 +291,9 @@
 </template>
 
 <script>
-import { fetchInstances, fetchSteps, fetchWorklistStatuses, fetchTemplateMeta, fetchVariables, createWorklist, updateWorklist, deleteWorklist } from '@/api/worklist'
+import { fetchInstances, fetchSteps, fetchWorklistStatuses, fetchVariables, createWorklist, updateWorklist, deleteWorklist } from '@/api/worklist'
 import { fetchBizTemplates } from '@/api/bizTemplate'
+import { fetchConfigTemplates } from '@/api/configTemplate'
 
 /**
  * 工单：横向筛选条 + 执行记录列表。
@@ -321,7 +325,7 @@ export default {
       // 新增工单弹窗
       createVisible: false,
       creating: false,
-      categories: [],
+      configTemplates: [],
       bizTemplates: [],
       variables: [],
       createForm: { sn: '', roomNo: '', templateSel: '', values: {}, worklistType: 'normal', extra: '', remark: '', active: true },
@@ -382,25 +386,24 @@ export default {
     goCreate() {
       this.openCreate()
     },
-    /** 打开新增弹窗：模板清单懒加载，弹窗各拉一次 */
+    /** 打开新增弹窗：每次拉取最新业务模板与配置模板，避免新建模板后看不到 */
     openCreate() {
       this.createVisible = true
-      if (this.categories.length === 0) {
-        fetchTemplateMeta()
-          .then(res => { this.categories = (res && res.data && res.data.categories) || [] })
-          .catch(() => {})
-      }
-      if (this.bizTemplates.length === 0) {
-        fetchBizTemplates()
-          .then(res => {
-            // 列表返回 { template, items } 结构，模板本体在 template 字段里，
-            // 拍平后再过滤：停用的业务模板不允许下发，不进下拉
-            this.bizTemplates = ((res && res.data) || [])
-              .map(d => d.template || {})
-              .filter(t => t.enabled !== false)
-          })
-          .catch(() => {})
-      }
+      fetchConfigTemplates({})
+        .then(res => {
+          this.configTemplates = ((res && res.data) || [])
+            .filter(t => t && t.enabled !== false)
+        })
+        .catch(() => { this.configTemplates = [] })
+      fetchBizTemplates()
+        .then(res => {
+          // 列表返回 { template, items } 结构，模板本体在 template 字段里，
+          // 拍平后再过滤：停用的业务模板不允许下发，不进下拉
+          this.bizTemplates = ((res && res.data) || [])
+            .map(d => d.template || {})
+            .filter(t => t.enabled !== false)
+        })
+        .catch(() => { this.bizTemplates = [] })
       this.resetCreateForm()
     },
     resetCreateForm() {
@@ -413,12 +416,17 @@ export default {
     onTemplateChange(value) {
       this.createForm.values = {}
       this.variables = []
-      if (!value || !value.startsWith('config:')) {
+      if (!value || !value.startsWith('cfg:')) {
         // 业务模板是整包下发，不需要单填业务参数
         return
       }
-      // 配置模板的变量清单由后端按业务类型给，新增业务不用改页面
-      fetchVariables(value.slice('config:'.length))
+      const tplId = Number(value.slice('cfg:'.length))
+      const tpl = this.configTemplates.find(t => t.id === tplId)
+      if (!tpl || !tpl.category) {
+        return
+      }
+      // 配置模板的变量清单由后端按业务类型给，填写项覆盖模板字段，留空沿用模板原值
+      fetchVariables(tpl.category)
         .then(res => { this.variables = (res && res.data) || [] })
         .catch(() => {})
     },
@@ -455,10 +463,17 @@ export default {
             ...extras
           })
         } else {
-          // 配置模板：建单接口
+          // 配置模板：携带实际 templateId 与对应 category 建单
+          const tplId = Number(sel.slice('cfg:'.length))
+          const tpl = this.configTemplates.find(t => t.id === tplId)
+          if (!tpl) {
+            this.$message.warning('所选配置模板不存在，请刷新后重试')
+            return
+          }
           await createWorklist({
             sn: this.createForm.sn.trim(),
-            category: sel.slice('config:'.length),
+            category: (tpl.category || '').toUpperCase(),
+            templateId: tpl.id,
             values: this.createForm.values,
             worklistDesc: '',
             ...extras
@@ -623,6 +638,12 @@ export default {
   color: #909399;
   font-size: 12px;
   line-height: 1.4;
+}
+.option-hint {
+  float: right;
+  color: #909399;
+  font-size: 12px;
+  margin-left: 12px;
 }
 .block-title {
   margin: 8px 0 4px;

@@ -13,6 +13,8 @@ import com.PilotACS.cpe.rpc.TaskPlanner;
 import com.PilotACS.cpe.session.CwmpSession;
 import com.PilotACS.cpe.store.CpeStore;
 import com.PilotACS.common.exception.BusinessException;
+import com.PilotACS.cpe.cloud.CloudModelParser.ModelIdentity;
+import com.PilotACS.cpe.cloud.CloudModelSyncService;
 import com.PilotACS.common.log.Logs;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
@@ -116,6 +118,7 @@ public class ModelProfileService {
     private final CapabilityDetector capabilityDetector;
     private final CpeProperties props;
     private final TaskPlanner planner;
+    private final CloudModelSyncService cloudModelSync;
 
     /** 从参数树私有节点识别运营商并回填（运营商定制前缀优先于厂商通用前缀） */
     public String detectIsp(String sn) {
@@ -810,43 +813,24 @@ public class ModelProfileService {
         if (model == null || model.isBlank() || version == null || version.isBlank()) {
             return null;
         }
-        if (isp != null && !isp.isBlank()) {
-            for (String ispCode : IspVariant.candidateCodes(isp)) {
-                Map<String, Object> row = store.findModelExact(brand, model, version, ispCode);
-                if (row != null) {
-                    return row;
+        Map<String, Object> matched = store.findModelForIsp(brand, model, version, isp);
+        if (matched != null) {
+            return matched;
+        }
+        if (isp == null || isp.isBlank()) {
+            // 运营商未知时沿用内置同版本单一运营商模板的发现逻辑，不跨运营商使用云端模板。
+            List<Map<String, Object>> builtin = store.findModelsByModelAndVersion(brand, model, version).stream()
+                    .filter(row -> !CloudModelSyncService.SOURCE_SN.equals(row.get("source_sn"))).toList();
+            if (!builtin.isEmpty()) {
+                String firstIsp = IspVariant.canonical(str(builtin.get(0).get("isp")));
+                if (builtin.stream().allMatch(row -> firstIsp.equals(IspVariant.canonical(str(row.get("isp")))))) {
+                    return builtin.get(0);
                 }
             }
         }
-        List<Map<String, Object>> candidates = store.findModelsByModelAndVersion(brand, model, version);
-        if (candidates.isEmpty()) {
-            return null;
-        }
-        if (isp != null && !isp.isBlank()) {
-            String canon = IspVariant.canonical(isp);
-            for (Map<String, Object> c : candidates) {
-                if (canon.equalsIgnoreCase(IspVariant.canonical(str(c.get("isp"))))) {
-                    return c;
-                }
-            }
-            // 同型号同版本仅有一条已适配模板时：若设备运营商已明确为三大运营商，禁止跨运营商误绑（仅允许复用通用/非运营商模板）
-            if (candidates.size() == 1) {
-                IspVariant devVar = IspVariant.of(isp);
-                IspVariant candVar = IspVariant.of(str(candidates.get(0).get("isp")));
-                if (devVar != null && devVar.isCarrier() && candVar != null && candVar.isCarrier() && devVar != candVar) {
-                    return null;
-                }
-                return candidates.get(0);
-            }
-            return null;
-        }
-        if (candidates.size() == 1) {
-            return candidates.get(0);
-        }
-        String firstIsp = IspVariant.canonical(str(candidates.get(0).get("isp")));
-        boolean sameIsp = firstIsp != null && candidates.stream()
-                .allMatch(c -> firstIsp.equalsIgnoreCase(IspVariant.canonical(str(c.get("isp")))));
-        return sameIsp ? candidates.get(0) : null;
+        // 本地无适用模板时异步拉取，不阻断设备上线。
+        cloudModelSync.requestAsync(ModelIdentity.of(brand, model, version, isp));
+        return null;
     }
 
     /** 纯 SQLite 实时匹配机型模板：严格按品牌+型号+固件版本+运营商查 SQLite cpe_model，绝不读取 MySQL model_id/adapted */

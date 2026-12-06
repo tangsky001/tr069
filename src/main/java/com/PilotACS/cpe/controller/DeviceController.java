@@ -6,6 +6,7 @@
 
 package com.PilotACS.cpe.controller;
 
+import com.PilotACS.cpe.cloud.CloudModelSyncService;
 import com.PilotACS.cpe.config.CpeProperties;
 import com.PilotACS.cpe.util.BatchSnUtils;
 import com.PilotACS.cpe.model.BrandName;
@@ -179,6 +180,9 @@ public class DeviceController {
             String rowSn = str(row.get("sn"));
             item.put("online", "online".equals(row.get("status")));
             item.put("ispText", IspVariant.text(str(row.get("isp"))));
+            Map<String, Object> matched = modelProfileService.resolveMatchedModel(row);
+            item.put("adapted", matched != null);
+            item.put("adaptedSource", adaptedSource(matched));
             item.put("lastContactTime", fmtMs(row.get("last_inform_ms")));
             Map<String, String> bizParams = bizBatch.getOrDefault(rowSn, Map.of());
             Map<String, Object> biz = new LinkedHashMap<>();
@@ -328,7 +332,19 @@ public class DeviceController {
         device.put("cwmpVersion", row.get("cwmp_version"));
         device.put("lastContactTime", fmtMs(row.get("last_inform_ms")));
         device.put("ispText", IspVariant.text(str(row.get("isp"))));
+        Map<String, Object> matched = modelProfileService.resolveMatchedModel(row);
+        device.put("adapted", matched != null);
+        device.put("adaptedModelKey", matched == null ? null : matched.get("model_key"));
+        device.put("adaptedSource", adaptedSource(matched));
         return Result.ok(Map.of("device", device, "session", sessionInfo(sn, row)));
+    }
+
+    private static String adaptedSource(Map<String, Object> matched) {
+        if (matched == null) {
+            return null;
+        }
+        return CloudModelSyncService.SOURCE_SN.equals(matched.get("source_sn"))
+                ? CloudModelSyncService.SOURCE_SN : "builtin";
     }
 
     @GetMapping("/{sn}/status")

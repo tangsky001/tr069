@@ -82,6 +82,19 @@
               <el-link type="primary" class="remark-edit" @click="openRemark(row)">修改</el-link>
             </div>
             <!-- 铭牌 MAC：设备标签上印的那个，取 LAN 口地址（WAN 的每条连接各有一份，会随通道变） -->
+            <!-- 机型参数：开源版不提供本地适配，未收录的型号只能从云端已审核机型库下载 -->
+            <div class="cell-model">
+              <el-tag :type="row.adapted ? 'success' : 'warning'" size="mini">
+                {{ row.adapted ? '机型参数已就绪' : '机型参数未下载' }}
+              </el-tag>
+              <el-link
+                v-if="canDeviceManage && (!row.adapted || row.adaptedSource === 'cloud')"
+                type="primary"
+                class="remark-edit"
+                :disabled="modelSyncing === row.sn"
+                @click="syncModelFromCloud(row)"
+              >{{ modelSyncing === row.sn ? '下载中…' : (row.adapted ? '刷新云端参数' : '从云端下载参数') }}</el-link>
+            </div>
             <div v-if="macOf(row.sn)" class="cell-mac">
               <i class="el-icon-postcard" /> {{ macOf(row.sn) }}
             </div>
@@ -918,7 +931,8 @@ import {
   fetchTelnetCredentials,
   updateDeviceWan,
   deleteDeviceWan,
-  collectDeviceBusiness
+  collectDeviceBusiness,
+  syncDeviceModelFromCloud
 } from '@/api/device'
 import { fetchRpcResult } from '@/api/rpc'
 import { fetchConfigTemplates } from '@/api/configTemplate'
@@ -938,6 +952,8 @@ export default {
   data() {
     return {
       loading: false,
+      // 正在从云端下载机型参数的设备 SN（同一时刻只发一个，避免连点刷爆云端限流）
+      modelSyncing: '',
       list: [],
       total: 0,
       // 表格高度：mounted / 窗口 resize 时按右侧列剩余空间算（内容多了表格内部滚动）
@@ -1914,6 +1930,29 @@ export default {
         }
       }, Math.max(1, config.listSeconds) * 1000)
     },
+    /** 从云端已审核机型库下载该设备型号的参数树，成功后刷新列表适配状态 */
+    async syncModelFromCloud(row) {
+      if (!row || !row.sn || this.modelSyncing) {
+        return
+      }
+      this.modelSyncing = row.sn
+      try {
+        const res = await syncDeviceModelFromCloud(row.sn)
+        const data = res.data || {}
+        if (data.found) {
+          this.$message.success(data.message || '已从云端下载机型参数')
+          this.load(true)
+        } else if (data.status === 'NOT_FOUND') {
+          this.$message.warning(data.message || '云端机型库暂未收录该型号，请联系官方适配')
+        } else {
+          this.$message.warning(data.message || '从云端下载机型参数失败，请稍后重试')
+        }
+      } catch (e) {
+        /* 请求层已提示错误 */
+      } finally {
+        this.modelSyncing = ''
+      }
+    },
     handleDeviceCommand(cmd, row) {
       if (cmd === 'business') {
         this.openBusiness(row.sn)
@@ -2690,6 +2729,13 @@ export default {
 }
 .cell-task .el-tag {
   margin-left: auto;
+}
+/* 机型参数状态 + 云端下载入口 */
+.cell-model {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 /* 铭牌 MAC：设备标签上印的，单独一行压在最下面 */
 .cell-mac {

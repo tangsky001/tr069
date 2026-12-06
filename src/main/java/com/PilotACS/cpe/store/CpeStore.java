@@ -6,6 +6,8 @@
 
 package com.PilotACS.cpe.store;
 
+import com.PilotACS.common.exception.BusinessException;
+
 import com.PilotACS.common.log.Logs;
 import com.PilotACS.cpe.model.CpeParam;
 import com.PilotACS.cpe.model.IspVariant;
@@ -895,6 +897,131 @@ public class CpeStore {
         paramTreeCache.evict(sn);
     }
 
+    /** 保存机型模板（单事务覆盖 cpe_model + cpe_model_param，model_key = 型号_版本；开源版仅供云端已审核参数树落库） */
+    public long saveModel(String brand, String model, String version, String isp, String ispVersion,
+                          String rootNode, String capabilityJson, String sourceSn, Map<String, CpeParam> params) {
+        long now = System.currentTimeMillis();
+        String normBrand = brand == null ? "" : brand.trim().toLowerCase(Locale.ROOT);
+        String normModel = model == null ? "" : model.trim();
+        String normVersion = version == null ? "" : version.trim();
+        String normIsp = isp == null || isp.isBlank() ? "COMMON" : isp.trim().toUpperCase(Locale.ROOT);
+        String modelKey = buildModelKey(normModel, normVersion);
+        String whereSql = " FROM cpe_model WHERE LOWER(brand)=LOWER(?) AND LOWER(model)=LOWER(?)"
+                + " AND LOWER(version)=LOWER(?) AND UPPER(isp)=UPPER(?)";
+
+        sqliteWriteLock.lock();
+        Long mid;
+        try {
+            mid = cpeTxTemplate.execute(st -> {
+                List<Map<String, Object>> existing = cpeJdbcTemplate.queryForList("SELECT id, source_sn" + whereSql,
+                        normBrand, normModel, normVersion, normIsp);
+                if ("cloud".equals(sourceSn) && existing.stream().anyMatch(row -> !"cloud".equals(row.get("source_sn")))) {
+                    throw new BusinessException(409, "云端机型参数不能覆盖本地模板");
+                }
+                long id;
+                if (existing.isEmpty()) {
+                    cpeJdbcTemplate.update("""
+                            INSERT INTO cpe_model (model_key, brand, model, version, isp, isp_version, root_node,
+                                                   capability_json, source_sn, status, created_at, updated_at)
+                            VALUES (?,?,?,?,?,?,?,?,?, 'ready', ?, ?)
+                            """, modelKey, normBrand, normModel, normVersion, normIsp, ispVersion,
+                            rootNode, capabilityJson, sourceSn, now, now);
+                    id = cpeJdbcTemplate.queryForObject("SELECT id" + whereSql, Long.class, normBrand, normModel, normVersion, normIsp);
+                } else {
+                    id = ((Number) existing.get(0).get("id")).longValue();
+                    cpeJdbcTemplate.update("""
+                            UPDATE cpe_model SET model_key=?, isp_version=?, root_node=?, capability_json=?, source_sn=?,
+                                                  status='ready', updated_at=? WHERE id=?
+                            """, modelKey, ispVersion, rootNode, capabilityJson, sourceSn, now, id);
+                }
+                cpeJdbcTemplate.update("DELETE FROM cpe_model_param WHERE model_id = ?", id);
+                List<Object[]> batch = new ArrayList<>();
+                for (CpeParam p : params.values()) {
+                    if (p == null || !ParamTreeFilter.keep(p.path())) {
+                        continue;
+                    }
+                    batch.add(new Object[]{id, p.path(), seededModelValue(p), p.type(), p.object() ? 1 : 0, p.writable() ? 1 : 0});
+                }
+                if (!batch.isEmpty()) {
+                    cpeJdbcTemplate.batchUpdate("""
+                            INSERT INTO cpe_model_param (model_id, path, value, value_type, object, writable)
+                            VALUES (?,?,?,?,?,?)
+                            ON CONFLICT(model_id, path) DO UPDATE SET
+                                value=excluded.value, value_type=excluded.value_type,
+                                object=excluded.object, writable=excluded.writable
+                            """, batch);
+                }
+                if (countModelParams(id) < 20) {
+                    throw new BusinessException(422, "机型参数树过滤后不足 20 条");
+                }
+                return id;
+            });
+        } finally {
+            sqliteWriteLock.unlock();
+        }
+        if (mid != null && mid > 0) {
+            String prefix = mid + ":";
+            modelParamCache.keySet().removeIf(k -> k.startsWith(prefix));
+        }
+        return mid == null ? 0L : mid;
+    }
+
+    public int countModelParams(long modelId) {
+        Integer n = cpeJdbcTemplate.queryForObject("SELECT COUNT(*) FROM cpe_model_param WHERE model_id = ?",
+                Integer.class, modelId);
+        return n == null ? 0 : n;
+    }
+
+    /** 机型入库后：取消台账同品牌+同型号+同版本设备遗留排队探测，并仅在台账 isp 为空时补全运营商（不写 MySQL 适配关联字段） */
+    public int bindMatchingDevicesToModel(String brand, String model, String version, String isp,
+                                          long modelId, String sourceSn) {
+        if (model == null || model.isBlank() || version == null || version.isBlank()) {
+            return 0;
+        }
+        long now = System.currentTimeMillis();
+        List<String> ispCodes = new ArrayList<>(IspVariant.candidateCodes(isp));
+        StringBuilder ispCond = new StringBuilder("(isp IS NULL OR isp = ''");
+        for (int i = 0; i < ispCodes.size(); i++) {
+            ispCond.append(" OR UPPER(isp) = UPPER(?)");
+        }
+        ispCond.append(')');
+        boolean hasBrand = brand != null && !brand.isBlank();
+        String brandCond = hasBrand ? " AND (manufacturer IS NULL OR manufacturer = '' OR LOWER(manufacturer) = LOWER(?))" : "";
+
+        List<Object> selectArgs = new ArrayList<>();
+        selectArgs.add(model.trim());
+        selectArgs.add(version.trim());
+        selectArgs.addAll(ispCodes);
+        if (hasBrand) {
+            selectArgs.add(brand.trim());
+        }
+        List<String> matchedSns = jdbcTemplate.queryForList("""
+                SELECT sn FROM cpe_device
+                WHERE LOWER(product_class) = LOWER(?) AND LOWER(software_version) = LOWER(?)
+                  AND """ + ispCond + brandCond, String.class, selectArgs.toArray());
+
+        String canonIsp = IspVariant.canonical(isp);
+        IspVariant ispVar = IspVariant.of(isp);
+        if (canonIsp != null && !canonIsp.isBlank() && ispVar != null && ispVar.isCarrier()) {
+            List<Object> updateArgs = new ArrayList<>(List.of(canonIsp, now, model.trim(), version.trim()));
+            if (hasBrand) {
+                updateArgs.add(brand.trim());
+            }
+            jdbcTemplate.update("""
+                    UPDATE cpe_device
+                    SET isp = ?, updated_at = ?
+                    WHERE LOWER(product_class) = LOWER(?) AND LOWER(software_version) = LOWER(?)
+                      AND (isp IS NULL OR isp = '')""" + brandCond, updateArgs.toArray());
+        }
+        for (String s : matchedSns) {
+            deviceInfoCache.evict(s);
+            cancelQueuedTasksByType(s, TaskPlanner.TYPE_ADAPT_PROBE, "同型号固件已从云端入库，自动取消排队探测");
+        }
+        Logs.info(Logs.Module.CPE, "机型模板入库后关联同型号设备", "模板id", modelId, "来源", sourceSn,
+                "关联设备数", matchedSns.size());
+        return matchedSns.size();
+    }
+
     public Map<String, Object> findModel(long id) {
         List<Map<String, Object>> list = cpeJdbcTemplate.queryForList("SELECT * FROM cpe_model WHERE id = ? LIMIT 1", id);
         return list.isEmpty() ? null : list.get(0);
@@ -925,6 +1052,26 @@ public class CpeStore {
                 ORDER BY updated_at DESC LIMIT 1
                 """, modelKey, model.trim(), version.trim(), ispVal);
         return byKey.isEmpty() ? null : byKey.get(0);
+    }
+
+    /** 按设备运营商及其别名匹配机型，未命中时只回退通用模板。 */
+    public Map<String, Object> findModelForIsp(String brand, String model, String version, String isp) {
+        String requestedIsp = isp == null || isp.isBlank() ? "COMMON" : isp;
+        for (String code : IspVariant.candidateCodes(requestedIsp)) {
+            Map<String, Object> row = findModelExact(brand, model, version, code);
+            if (row != null) {
+                return row;
+            }
+        }
+        if (!"COMMON".equals(IspVariant.canonical(requestedIsp))) {
+            for (String code : IspVariant.candidateCodes("COMMON")) {
+                Map<String, Object> row = findModelExact(brand, model, version, code);
+                if (row != null) {
+                    return row;
+                }
+            }
+        }
+        return null;
     }
 
     /** 按型号+固件版本（model_key，如 HS814V6_2.0.0.0）查询所有候选模板（非空品牌绝不跨品牌误匹配） */

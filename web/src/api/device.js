@@ -315,3 +315,24 @@ export function setDeviceParams(sn, items) {
     data: { items }
   })
 }
+
+/**
+ * 开源版：按设备当前品牌/型号/固件版本/运营商，从云端已审核机型库下载参数树到本地。
+ * 返回 { status, found, paramCount, linkedDevices, modelKey, message }。
+ */
+export function syncDeviceModelFromCloud(sn) {
+  return request({
+    url: '/device/' + encodeURIComponent(sn) + '/model-sync',
+    method: 'post',
+    timeout: 30000
+  })
+}
+
+/** 查询云端已入库机型目录摘要：{ records, total, page, pageSize } */
+export function fetchCloudModelCatalog(params) {
+  return request({
+    url: '/models/cloud-catalog',
+    method: 'get',
+    params
+  })
+}
