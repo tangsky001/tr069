@@ -11,6 +11,7 @@ import com.PilotACS.cpe.service.ConnectionRequestService.KickResult;
 import com.PilotACS.common.log.Logs;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -20,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -72,6 +74,8 @@ public class RedisTaskQueue {
     private volatile boolean stopped = false;
     private final AtomicBoolean draining = new AtomicBoolean(false);
     private final AtomicBoolean drainRequested = new AtomicBoolean(false);
+    private final AtomicInteger consecutiveFailures = new AtomicInteger();
+    private final AtomicLong lastResetAtMs = new AtomicLong();
 
     public RedisTaskQueue(StringRedisTemplate template,
                           CpeProperties props, DispatchHandler handler) {
@@ -101,9 +105,11 @@ public class RedisTaskQueue {
                 return false;
             }
             template.opsForList().leftPush(CpeRedisKeys.TASK_QUEUE, toMessage(sn, taskId, 0));
+            consecutiveFailures.set(0);
             signalDrain();
             return true;
         } catch (Exception e) {
+            onRedisFailure(e);
             Logs.warn(Logs.Module.CPE_PUSH, "任务派发入队失败（降级直接唤醒）", "sn", sn, "任务", taskId,
                     "原因", e.getMessage());
             return false;
@@ -161,7 +167,9 @@ public class RedisTaskQueue {
                 String msg;
                 try {
                     msg = template.opsForList().rightPopAndLeftPush(CpeRedisKeys.TASK_QUEUE, PROCESSING_QUEUE);
+                    consecutiveFailures.set(0);
                 } catch (Exception e) {
+                    onRedisFailure(e);
                     Logs.warn(Logs.Module.CPE_PUSH, "任务派发队列消费失败", "原因", e.getMessage());
                     return;
                 }
@@ -263,6 +271,7 @@ public class RedisTaskQueue {
                 }
             }
         } catch (Exception e) {
+            onRedisFailure(e);
             Logs.warn(Logs.Module.CPE_PUSH, "派发租约回收失败，下轮重试", "原因", e.getMessage());
         }
     }
@@ -294,9 +303,51 @@ public class RedisTaskQueue {
                 Logs.info(Logs.Module.CPE_PUSH, "已回收未确认的派发消息", "条数", moved);
             }
             recovered = true;
+            consecutiveFailures.set(0);
         } catch (Exception e) {
+            onRedisFailure(e);
             Logs.warn(Logs.Module.CPE_PUSH, "派发消息回收失败，下轮重试", "原因", e.getMessage());
         }
+    }
+
+    /** 连续超时或断连时主动重置 Lettuce 共享连接，避免 Windows 休眠/控制台暂停后永久假死 */
+    private void onRedisFailure(Exception e) {
+        if (!isTimeoutOrDisconnect(e)) {
+            return;
+        }
+        int fails = consecutiveFailures.incrementAndGet();
+        if (fails < 3) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long prev = lastResetAtMs.get();
+        if (now - prev < 10_000L || !lastResetAtMs.compareAndSet(prev, now)) {
+            return;
+        }
+        consecutiveFailures.set(0);
+        if (template.getConnectionFactory() instanceof LettuceConnectionFactory lcf) {
+            try {
+                lcf.resetConnection();
+                Logs.warn(Logs.Module.CPE_PUSH, "Redis 连续超时，已重置 Lettuce 共享连接触发重连",
+                        "连续失败", fails, "原因", e.getMessage());
+            } catch (Exception resetEx) {
+                Logs.warn(Logs.Module.CPE_PUSH, "重置 Lettuce 共享连接失败", "原因", resetEx.getMessage());
+            }
+        }
+    }
+
+    private static boolean isTimeoutOrDisconnect(Throwable t) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            String name = cur.getClass().getSimpleName();
+            if (name.contains("Timeout") || name.contains("ConnectionFailure")) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null && msg.toLowerCase(java.util.Locale.ROOT).contains("timed out")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String toMessage(String sn, long taskId, int retry) throws Exception {

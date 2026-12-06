@@ -8,6 +8,8 @@ package com.PilotACS.cpe.redis;
 
 import com.PilotACS.common.log.Logs;
 import io.lettuce.core.ClientOptions;
+import io.lettuce.core.SocketOptions;
+import io.lettuce.core.TimeoutOptions;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.data.redis.RedisProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -24,6 +26,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.listener.ChannelTopic;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import java.time.Duration;
@@ -55,9 +58,17 @@ public class CpeRedisConfig {
     private LettuceClientConfiguration clientConfig(Duration maxTimeout) {
         Duration configured = props.getTimeout() != null ? props.getTimeout() : Duration.ofSeconds(5);
         Duration timeout = configured.compareTo(maxTimeout) > 0 ? maxTimeout : configured;
+        SocketOptions socketOptions = SocketOptions.builder()
+                .connectTimeout(Duration.ofSeconds(3))
+                .keepAlive(true)
+                .tcpNoDelay(true)
+                .build();
         ClientOptions options = ClientOptions.builder()
                 .disconnectedBehavior(ClientOptions.DisconnectedBehavior.REJECT_COMMANDS)
                 .autoReconnect(true)
+                .pingBeforeActivateConnection(true)
+                .socketOptions(socketOptions)
+                .timeoutOptions(TimeoutOptions.enabled())
                 .build();
         return LettuceClientConfiguration.builder()
                 .commandTimeout(timeout)
@@ -79,13 +90,13 @@ public class CpeRedisConfig {
     @Bean
     @Primary
     public RedisConnectionFactory redisConnectionFactory() {
-        return new LettuceConnectionFactory(standalone(0), clientConfig(Duration.ofSeconds(2)));
+        return new LettuceConnectionFactory(standalone(0), clientConfig(Duration.ofSeconds(5)));
     }
 
     /** DB1 会话域连接工厂（快速失败降级，防止断连阻塞 CWMP 业务线程） */
     @Bean
     public RedisConnectionFactory sessionRedisConnectionFactory() {
-        return new LettuceConnectionFactory(standalone(1), clientConfig(Duration.ofSeconds(1)));
+        return new LettuceConnectionFactory(standalone(1), clientConfig(Duration.ofSeconds(3)));
     }
 
     /** DB0 StringRedisTemplate */
@@ -119,6 +130,48 @@ public class CpeRedisConfig {
     public KeyspaceEventsEnsurer keyspaceEventsEnsurer(
             @Qualifier("sessionStringRedisTemplate") StringRedisTemplate sessionTemplate) {
         return new KeyspaceEventsEnsurer(sessionTemplate);
+    }
+
+    /** 定期保活与半开连接自愈：避免系统休眠、控制台暂停或空闲断连后 Lettuce 长期卡死在旧连接上 */
+    @Bean
+    public RedisConnectionKeepAlive redisConnectionKeepAlive(
+            @Qualifier("stringRedisTemplate") StringRedisTemplate db0Template,
+            @Qualifier("sessionStringRedisTemplate") StringRedisTemplate db1Template) {
+        return new RedisConnectionKeepAlive(db0Template, db1Template);
+    }
+
+    public static class RedisConnectionKeepAlive {
+
+        private final StringRedisTemplate db0Template;
+        private final StringRedisTemplate db1Template;
+
+        RedisConnectionKeepAlive(StringRedisTemplate db0Template, StringRedisTemplate db1Template) {
+            this.db0Template = db0Template;
+            this.db1Template = db1Template;
+        }
+
+        @Scheduled(fixedDelay = 30_000, initialDelay = 30_000)
+        public void keepAlive() {
+            probeOrReset("DB0", db0Template);
+            probeOrReset("DB1", db1Template);
+        }
+
+        private void probeOrReset(String label, StringRedisTemplate template) {
+            try {
+                template.execute((RedisCallback<String>) conn -> conn.ping());
+            } catch (Exception e) {
+                if (template.getConnectionFactory() instanceof LettuceConnectionFactory lcf) {
+                    try {
+                        lcf.resetConnection();
+                        Logs.warn(Logs.Module.CPE, "Redis 保活探测失败，已重置共享连接触发重连",
+                                "库", label, "原因", e.getMessage());
+                    } catch (Exception resetEx) {
+                        Logs.warn(Logs.Module.CPE, "Redis 重置共享连接失败",
+                                "库", label, "原因", resetEx.getMessage());
+                    }
+                }
+            }
+        }
     }
 
     public static class KeyspaceEventsEnsurer {
