@@ -13,7 +13,9 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
@@ -24,6 +26,7 @@ import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.util.AttributeKey;
+import io.netty.util.ReferenceCountUtil;
 import org.springframework.stereotype.Component;
 
 import java.net.InetSocketAddress;
@@ -35,6 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 /** CWMP 报文处理器（IO 线程零阻塞方法/认证预检 + AUTO_READ 背压 + Java 21 虚拟线程并发执行与在飞限流，杜绝 ByteBuf 积压 OOM 与 16 线程饥饿） */
 @Component
@@ -43,15 +47,27 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
 
     private static final AttributeKey<String> ATTR_SESSION_ID = AttributeKey.valueOf("cwmp.sessionId");
     private static final AttributeKey<Boolean> ATTR_IN_FLIGHT = AttributeKey.valueOf("cwmp.inFlight");
+    private static final AttributeKey<Boolean> ATTR_CLOSING = AttributeKey.valueOf("cwmp.closing");
     private static final int MAX_IN_FLIGHT_REQUESTS = 512;
+    private static final long GRACEFUL_CLOSE_DELAY_MS = 2000L;
 
-    private final CwmpService cwmpService;
+    @FunctionalInterface
+    interface ReplyProcessor {
+        CwmpService.Reply process(String body, String sessionId, String remoteAddr, String requestAcsUrl);
+    }
+
+    private final ReplyProcessor replyProcessor;
     private final CpeProperties props;
     private volatile ExecutorService bizExecutor;
     private volatile Semaphore bizPermits;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public CwmpNettyHandler(CwmpService cwmpService, CpeProperties props) {
-        this.cwmpService = cwmpService;
+        this(props, cwmpService::processRequest);
+    }
+
+    CwmpNettyHandler(CpeProperties props, ReplyProcessor replyProcessor) {
+        this.replyProcessor = replyProcessor;
         this.props = props;
         initExecutor();
     }
@@ -75,6 +91,9 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest request) {
+        if (Boolean.TRUE.equals(ctx.channel().attr(ATTR_CLOSING).get())) {
+            return;
+        }
         String remoteAddr = remoteAddr(ctx, request);
         // 1. 单连接串行门禁最前置：TR-069 CWMP 为严格半双工，任何在飞期间的 pipelined 请求（含非 POST/认证失败）一律立即拒绝并断连，杜绝乱序回包
         if (Boolean.TRUE.equals(ctx.channel().attr(ATTR_IN_FLIGHT).get())) {
@@ -147,7 +166,7 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
             }
             CwmpService.Reply reply;
             try {
-                reply = cwmpService.processRequest(body, sessionId, remoteAddr, requestAcsUrl);
+                reply = replyProcessor.process(body, sessionId, remoteAddr, requestAcsUrl);
             } catch (Exception e) {
                 Logs.error(Logs.Module.CPE, "CWMP 报文处理异常", e,
                         "地址", remoteAddr, "报文", uri);
@@ -170,7 +189,8 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
                     r.headers().set(HttpHeaderNames.SET_COOKIE, "session=" + settled.newSessionId() + "; Path=/");
                 }
             });
-            // TR-069 §3.7.1.2 / A.3.2.6：204 结束 CWMP 会话（尤其是 Reboot/FactoryReset 之后）必须发 Connection: close 并断连，确保光猫立即触发重启
+            // TR-069 §3.7.1.2 / A.3.2.6：204 结束 CWMP 会话（尤其是 Reboot/FactoryReset 之后）发 Connection: close 并半关闭优雅断连，
+            // 先开启读取排空嵌入式光猫在 XML 尾部附带的 \r\n，防止 Windows Winsock 因接收缓冲残留未读字节发出 TCP RST 导致光猫取消重启
             closeAfter = !keepAlive || settled.httpStatus() == HttpResponseStatus.NO_CONTENT.code();
             writeResponse(ctx, response, !closeAfter);
         } finally {
@@ -193,13 +213,61 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
         if (keepAlive) {
             ctx.writeAndFlush(response);
         } else {
-            ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+            Runnable gracefulWriteAndClose = () -> {
+                ctx.channel().attr(ATTR_CLOSING).set(Boolean.TRUE);
+                // 移除 HTTP 解码器并挂原始字节排空器，把光猫在 XML 后附带的 \r\n 从 Windows Winsock 接收缓冲彻底读空，杜绝 closesocket 触发 TCP RST
+                if (ctx.pipeline().get("aggregator") != null) {
+                    ctx.pipeline().remove("aggregator");
+                }
+                if (ctx.pipeline().get("expectContinue") != null) {
+                    ctx.pipeline().remove("expectContinue");
+                }
+                if (ctx.pipeline().get("codec") != null) {
+                    ctx.writeAndFlush(response).addListener(future -> {
+                        if (ctx.pipeline().get("codec") != null) {
+                            ctx.pipeline().replace("codec", "drain", new ChannelInboundHandlerAdapter() {
+                                @Override
+                                public void channelRead(ChannelHandlerContext dctx, Object msg) {
+                                    ReferenceCountUtil.release(msg);
+                                }
+
+                                @Override
+                                public void exceptionCaught(ChannelHandlerContext dctx, Throwable cause) {
+                                    // 半关闭排空期忽略对端断连异常
+                                }
+                            });
+                        }
+                        if (ctx.channel().isActive()) {
+                            ctx.channel().config().setAutoRead(true);
+                            ctx.channel().read();
+                        }
+                        if (ctx.channel() instanceof SocketChannel sc && sc.isActive()) {
+                            sc.shutdownOutput();
+                            ctx.executor().schedule(() -> {
+                                if (sc.isActive()) {
+                                    sc.close();
+                                }
+                            }, GRACEFUL_CLOSE_DELAY_MS, TimeUnit.MILLISECONDS);
+                        } else {
+                            ctx.channel().close();
+                        }
+                    });
+                } else {
+                    ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+                }
+            };
+            if (ctx.executor().inEventLoop()) {
+                gracefulWriteAndClose.run();
+            } else {
+                ctx.executor().execute(gracefulWriteAndClose);
+            }
         }
     }
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
         ctx.channel().attr(ATTR_IN_FLIGHT).set(Boolean.FALSE);
+        ctx.channel().attr(ATTR_CLOSING).set(Boolean.FALSE);
         ctx.channel().attr(ATTR_SESSION_ID).set(null);
         super.channelInactive(ctx);
     }
@@ -218,6 +286,9 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         ctx.channel().attr(ATTR_IN_FLIGHT).set(Boolean.FALSE);
+        if (Boolean.TRUE.equals(ctx.channel().attr(ATTR_CLOSING).get())) {
+            return;
+        }
         if (cause instanceof io.netty.handler.codec.TooLongFrameException) {
             Logs.warn(Logs.Module.CPE, "CWMP 报文超出体积上限，连接关闭", "地址", remoteAddr(ctx), "原因", cause.getMessage());
         } else {
