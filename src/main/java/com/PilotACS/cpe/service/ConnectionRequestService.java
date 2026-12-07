@@ -51,6 +51,8 @@ public class ConnectionRequestService {
     private static final int MAX_KICKS = 10;
     /** 踢成功后等待设备 Inform 的归因窗口 */
     private static final long KICK_INFORM_WINDOW_MS = 60_000L;
+    /** 反向连接已应答后等待设备回连 Inform 的确认窗口，超时重踢 */
+    private static final long KICK_CONFIRM_MS = 20_000L;
     private static final int MIN_WAKE_CONCURRENCY = 64;
     private static final java.security.SecureRandom SECURE_RANDOM = new java.security.SecureRandom();
 
@@ -347,7 +349,14 @@ public class ConnectionRequestService {
             if (outcome == WakeOutcome.OK) {
                 Logs.info(Logs.Module.CPE_PUSH, "反向连接成功", "sn", sn, "第几次", round + 1);
                 registry.markKickPending(sn, KICK_INFORM_WINDOW_MS);
-                pendingKicks.remove(sn, kick);
+                if (round + 1 >= MAX_KICKS) {
+                    Logs.warn(Logs.Module.CPE_PUSH, "光猫多次应答反向连接但未回连 ACS，请核对光猫 ACS URL 与本机防火墙",
+                            "sn", sn, "次数", MAX_KICKS);
+                    pendingKicks.remove(sn, kick);
+                    return;
+                }
+                // 部分固件回 200 后并不发起会话；保留本链，确认窗口内无 Inform 则重踢，Inform 到达时 cancelKick 终止本链
+                scheduleKick(sn, target, username, password, round + 1, KICK_CONFIRM_MS, kick);
                 return;
             }
             if (outcome == WakeOutcome.AUTH_REJECTED) {
