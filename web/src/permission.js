@@ -80,3 +80,16 @@ router.afterEach(() => {
   // finish progress bar
   NProgress.done()
 })
+
+router.onError((error) => {
+  NProgress.done()
+  const msg = (error && (error.message || String(error))) || ''
+  if (/ChunkLoadError|Loading (?:CSS )?chunk [\w-]+ failed|Unexpected token '<'/i.test(msg)) {
+    const key = 'pilotacs_chunk_reload'
+    const target = window.location.hash || window.location.pathname
+    if (sessionStorage.getItem(key) !== target) {
+      sessionStorage.setItem(key, target)
+      window.location.reload()
+    }
+  }
+})

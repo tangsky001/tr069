@@ -38,6 +38,7 @@ ALLOWED_CENTER_TOKENS = (
 )
 # 开源版必须具备的云端下载能力
 REQUIRED_CLASSES = (
+    "BOOT-INF/classes/static/index.html",
     "BOOT-INF/classes/com/PilotACS/common/runtime/CenterEndpoint.class",
     "BOOT-INF/classes/com/PilotACS/cpe/cloud/CloudModelSyncService.class",
     "BOOT-INF/classes/com/PilotACS/cpe/cloud/CloudModelController.class",

@@ -65,8 +65,14 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(NoResourceFoundException.class)
-    public Result<Void> handleNotFound(NoResourceFoundException e) {
+    public Result<Void> handleNotFound(NoResourceFoundException e,
+                                       jakarta.servlet.http.HttpServletRequest request,
+                                       jakarta.servlet.http.HttpServletResponse response) {
         Logs.warn(Logs.Module.EXCEPTION, "请求了不存在的资源", "路径", e.getResourcePath());
+        response.setHeader("Cache-Control", "no-store");
+        if (!request.getRequestURI().startsWith("/api/")) {
+            response.setStatus(jakarta.servlet.http.HttpServletResponse.SC_NOT_FOUND);
+        }
         return Result.fail(404, "资源不存在: " + e.getResourcePath());
     }
 
