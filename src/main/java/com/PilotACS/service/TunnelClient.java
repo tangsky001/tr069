@@ -153,8 +153,9 @@ public class TunnelClient {
             },
             new ThreadPoolExecutor.AbortPolicy());
 
-    /** 复用的 HttpClient */
+    /** 复用的 HttpClient（固定 HTTP/1.1 避免伪头，透传本地响应头） */
     private final HttpClient httpClient = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
             .connectTimeout(Duration.ofSeconds(5))
             .build();
 
@@ -489,14 +490,17 @@ public class TunnelClient {
                 String headerName = entry.getKey();
                 if (headerName == null) continue;
                 if (headerName.equalsIgnoreCase("Content-Length")
-                        || headerName.equalsIgnoreCase("Transfer-Encoding")) {
+                        || headerName.equalsIgnoreCase("Transfer-Encoding")
+                        || headerName.equalsIgnoreCase("Connection")
+                        || headerName.startsWith(":")) {
                     continue;
                 }
                 for (String v : entry.getValue()) {
                     respHead.append(headerName).append(": ").append(v).append("\r\n");
                 }
             }
-            respHead.append("Content-Length: ").append(respBody.length).append("\r\n").append("\r\n");
+            respHead.append("Content-Length: ").append(respBody.length).append("\r\n")
+                    .append("Connection: close\r\n\r\n");
 
             byte[] respHeadBytes = respHead.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
             byte[] respBytes = new byte[respHeadBytes.length + respBody.length];

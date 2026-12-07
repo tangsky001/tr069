@@ -13,10 +13,14 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
+import org.springframework.boot.web.server.Compression;
+import org.springframework.boot.web.server.WebServerFactoryCustomizer;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.boot.web.servlet.server.ConfigurableServletWebServerFactory;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
+import org.springframework.util.unit.DataSize;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.method.HandlerTypePredicate;
 import org.springframework.web.servlet.config.annotation.CorsRegistry;
@@ -101,5 +105,21 @@ public class WebConfig implements WebMvcConfigurer {
         reg.setOrder(Ordered.HIGHEST_PRECEDENCE);
         reg.addUrlPatterns("/", "/index.html");
         return reg;
+    }
+
+    /** 代码级默认开启 Gzip 压缩（无需改外置 application.yml，降低静态分片传输体积约 75%） */
+    @Bean
+    public WebServerFactoryCustomizer<ConfigurableServletWebServerFactory> servletCompressionCustomizer() {
+        return factory -> {
+            Compression compression = new Compression();
+            compression.setEnabled(true);
+            compression.setMinResponseSize(DataSize.ofBytes(1024));
+            compression.setMimeTypes(new String[]{
+                    "text/html", "text/xml", "text/plain", "text/css",
+                    "text/javascript", "application/javascript",
+                    "application/json", "application/xml", "image/svg+xml"
+            });
+            factory.setCompression(compression);
+        };
     }
 }
