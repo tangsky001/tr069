@@ -108,15 +108,9 @@ public class TaskPlanner {
                 }
                 if (Boolean.TRUE.equals(params.get("resume")) && !names.isEmpty()) {
                     java.util.Set<String> done = new java.util.HashSet<>(strList(params.get("completedNames")));
-                    List<String> remaining = names.stream().filter(n -> {
-                        if (n == null || n.isBlank()) {
-                            return false;
-                        }
-                        if (!done.isEmpty()) {
-                            return !done.contains(n);
-                        }
-                        return !n.endsWith(".") && data.value(n) == null;
-                    }).toList();
+                    List<String> remaining = names.stream()
+                            .filter(n -> n != null && !n.isBlank() && !done.contains(n))
+                            .toList();
                     Logs.info(Logs.Module.CPE_PUSH, "任务断点续跑", "任务", run.getTaskId(),
                             "总数", names.size(), "已采", names.size() - remaining.size(),
                             "待采", remaining.size());

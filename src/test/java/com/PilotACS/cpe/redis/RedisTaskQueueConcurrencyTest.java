@@ -3,6 +3,7 @@ package com.PilotACS.cpe.redis;
 import com.PilotACS.cpe.config.CpeProperties;
 import com.PilotACS.cpe.service.ConnectionRequestService.KickResult;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.ListOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -21,13 +22,13 @@ class RedisTaskQueueConcurrencyTest {
     private static final class StubRedisTemplate extends StringRedisTemplate {
         final ConcurrentLinkedQueue<String> queue = new ConcurrentLinkedQueue<>();
         final AtomicInteger scriptExecutions = new AtomicInteger();
+        boolean failStartupRecovery;
 
         @SuppressWarnings("unchecked")
         private final ListOperations<String, String> listOps = (ListOperations<String, String>) Proxy.newProxyInstance(
                 ListOperations.class.getClassLoader(),
                 new Class<?>[]{ListOperations.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "range" -> List.of();
                     case "rightPopAndLeftPush" -> queue.poll();
                     case "size" -> (long) queue.size();
                     case "leftPush" -> {
@@ -58,6 +59,12 @@ class RedisTaskQueueConcurrencyTest {
         @Override
         @SuppressWarnings("unchecked")
         public <T> T execute(RedisScript<T> script, List<String> keys, Object... args) {
+            if (args.length == 4) {
+                if (failStartupRecovery && "1".equals(args[3])) {
+                    throw new DataAccessResourceFailureException("启动回收失败（测试）");
+                }
+                return (T) Long.valueOf(0L);
+            }
             scriptExecutions.incrementAndGet();
             return (T) Long.valueOf(1L);
         }
@@ -92,6 +99,25 @@ class RedisTaskQueueConcurrencyTest {
             assertEquals(120, handled.get());
             assertTrue(maxInFlight.get() >= 8, "应并发派发而非单线程串行，实际最大并发=" + maxInFlight.get());
             assertTrue(maxInFlight.get() <= 64, "并发不应超过 64 信号量上限，实际最大并发=" + maxInFlight.get());
+        } finally {
+            queue.shutdown();
+        }
+    }
+
+    @Test
+    void startupRecoveryFailureDoesNotStopHealthyMainQueue() {
+        StubRedisTemplate template = new StubRedisTemplate();
+        template.failStartupRecovery = true;
+        template.queue.add("{\"sn\":\"SN-RECOVER-FAIL\",\"taskId\":42,\"retry\":0}");
+        AtomicInteger handled = new AtomicInteger();
+        RedisTaskQueue queue = new RedisTaskQueue(template, new CpeProperties(), (sn, taskId) -> {
+            handled.incrementAndGet();
+            return KickResult.ACCEPTED;
+        });
+        try {
+            queue.drainSync();
+            assertEquals(1, handled.get());
+            assertEquals(1, template.scriptExecutions.get(), "主队列任务仍应正常 ACK");
         } finally {
             queue.shutdown();
         }

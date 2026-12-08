@@ -771,47 +771,37 @@ public class CwmpService {
                         gpvVals.put(p.path(), p.value() == null ? "" : p.value());
                     }
                 }
-                // GPV 缺项不能证明实例消失；WAN 删除仅由带完整预检证据的编排执行。
-                if (cur.getTaskId() > 0 && req.getNames() != null && !req.getNames().isEmpty()) {
+                // GPV 缺项不能证明实例消失；断点只登记本次响应中有证据的请求路径。
+                if (req.getNames() != null) {
                     @SuppressWarnings("unchecked")
-                    Set<String> completedNames = (Set<String>) cur.getCollected()
-                            .computeIfAbsent("completedNames", k -> new java.util.LinkedHashSet<String>());
+                    Set<String> completedNames = cur.getTaskId() > 0
+                            ? (Set<String>) cur.getCollected()
+                                    .computeIfAbsent("completedNames", k -> new java.util.LinkedHashSet<String>())
+                            : null;
+                    List<String> missing = new ArrayList<>();
                     for (String name : req.getNames()) {
-                        if (name != null && !name.isBlank()) {
+                        if (name == null || name.isBlank()) {
+                            continue;
+                        }
+                        boolean returned = name.endsWith(".")
+                                ? returnedPaths.stream().anyMatch(path -> path != null && path.startsWith(name))
+                                : returnedPaths.contains(name);
+                        if (!returned) {
+                            missing.add(name);
+                        } else if (completedNames != null) {
                             completedNames.add(name);
                         }
                     }
-                }
-                if (req.getNames() != null) {
-                    List<String> missing = new ArrayList<>();
-                    for (String n : req.getNames()) {
-                        if (n == null || n.isBlank()) {
-                            continue;
-                        }
-                        if (n.endsWith(".")) {
-                            boolean anyUnder = msg.getResults().stream()
-                                    .anyMatch(r -> r.path() != null && r.path().startsWith(n));
-                            if (!anyUnder) {
-                                missing.add(n);
-                            }
-                        } else if (!s.getData().has(n)) {
-                            missing.add(n);
-                        }
-                    }
                     if (!missing.isEmpty()) {
-                        if ("collect".equals(s.getPendingPurpose())) {
-                            if (req.getNames().size() == 1) {
-                                String single = req.getNames().get(0);
-                                if (single != null && !single.isBlank() && !single.endsWith(".")
-                                        && !returnedPaths.contains(single)) {
-                                    modelProfileService.rememberBadParam(s.getSn(), single);
-                                }
-                            } else if (!returnedPaths.isEmpty()) {
-                                // 批量采集部分成功但静默漏回的叶子，按短退避(10分钟)登记，减少重复无效往返且不影响后续自愈
-                                for (String m : missing) {
-                                    if (m != null && !m.isBlank() && !m.endsWith(".") && !returnedPaths.contains(m)) {
-                                        modelProfileService.rememberBadParam(s.getSn(), m, 9002);
-                                    }
+                        if (cur.getTaskId() > 0 && !"verify".equals(s.getPendingPurpose())) {
+                            cur.getCollected().put("partial", true);
+                        }
+                        if ("collect".equals(s.getPendingPurpose())
+                                && (req.getNames().size() == 1 || !returnedPaths.isEmpty())) {
+                            for (String name : missing) {
+                                if (!name.endsWith(".")) {
+                                    // 静默漏回不是明确的 9005，单叶和批量都只短暂退避。
+                                    modelProfileService.rememberBadParam(s.getSn(), name, 9002);
                                 }
                             }
                         }
@@ -1469,16 +1459,29 @@ public class CwmpService {
             return null;
         }
         while (true) {
-            if (s.getCurrent() == null) {
-                if (s.getQueue().isEmpty()) {
-                    loadQueuedTasks(s);
-                }
-                if (s.getQueue().isEmpty()) {
-                    return null;
-                }
-                s.setCurrent(s.getQueue().poll());
+            boolean starting = s.getCurrent() == null;
+            if (starting && s.getQueue().isEmpty()) {
+                loadQueuedTasks(s);
             }
-            TaskRun cur = s.getCurrent();
+            TaskRun cur = starting ? s.getQueue().poll() : s.getCurrent();
+            if (cur == null) {
+                return null;
+            }
+            if (!allowWrites && !cur.finished()
+                    && switch (cur.peek().request().getKind()) {
+                        case GPN, GPV, GET_RPC_METHODS -> false;
+                        default -> true;
+                    }) {
+                // 仅 IP 命中时未下发写命令，待执行任务也不能变成会话中断的在飞任务。
+                if (starting) {
+                    s.getQueue().addFirst(cur);
+                }
+                warnIpFallbackWriteSuppressed(s.getSn(), cur.getTaskId(), cur.peek().request().getKind());
+                return null;
+            }
+            if (starting) {
+                s.setCurrent(cur);
+            }
             if (cur.finished()) {
                 if (!cur.isCompleted()) {
                     completeTask(s, cur, Map.of());
@@ -1542,14 +1545,6 @@ public class CwmpService {
                 lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
                 s.setCurrent(null);
                 delayedResumeKicks.put(s.getSn(), System.currentTimeMillis() + RESUME_KICK_DELAY_MS);
-                return null;
-            }
-            if (!allowWrites && !cur.getSteps().isEmpty()
-                    && switch (cur.getSteps().peek().request().getKind()) {
-                        case GPN, GPV, GET_RPC_METHODS -> false;
-                        default -> true;
-                    }) {
-                warnIpFallbackWriteSuppressed(s.getSn(), cur.getTaskId(), cur.getSteps().peek().request().getKind());
                 return null;
             }
             TaskRun.RpcStep step = cur.poll();
@@ -1854,12 +1849,12 @@ public class CwmpService {
                         && "collect".equals(s.getPendingPurpose())
                         && reason != null && reason.contains("空闲超时")
                         && s.getPending().getNames() != null && s.getPending().getNames().size() == 1) {
-                    // 能力探测单子树部分路径 GPV 导致光猫静默挂死超时：拉黑该毒前缀（排除 DeviceInfo/ManagementServer），续跑时跳过防重复卡死
+                    // 续跑时暂时跳过导致光猫静默超时的单个子树，基础信息和管理连接仍保留。
                     String poisonPath = s.getPending().getNames().get(0);
-                    if (poisonPath != null && !poisonPath.isBlank()
+                    if (poisonPath != null && poisonPath.endsWith(".")
                             && !poisonPath.endsWith(".DeviceInfo.")
                             && !poisonPath.endsWith(".ManagementServer.")) {
-                        modelProfileService.rememberBadParam(s.getSn(), poisonPath, 9002);
+                        modelProfileService.rememberTimedOutProbeSubtree(s.getSn(), poisonPath);
                         Logs.warn(Logs.Module.CPE_OFFLINE, "能力探测单子树 GPV 触发会话空闲超时，记入跳过清单防重复卡死",
                                 "sn", s.getSn(), "路径", poisonPath);
                     }

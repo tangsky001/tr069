@@ -632,15 +632,22 @@ public class ModelProfileService {
     private static final long BAD_PARAM_TRANSIENT_TTL_MS = 10L * 60 * 1000L;
 
     /** 记住设备不认的参数名（绝不拉黑以 '.' 结尾的子树前缀） */
-    public void rememberBadParam(String sn, String name) {
-        rememberBadParam(sn, name, 9005);
-    }
-
     /** 按错误码分类记住不可读单叶：9001/9002/9004 临时错误短退避 10 分钟，9003/9005/9006/9007 持续 24 小时 */
     public void rememberBadParam(String sn, String name, int faultCode) {
         if (sn == null || name == null || name.endsWith(".")) {
             return;
         }
+        long ttl = (faultCode == 9001 || faultCode == 9002 || faultCode == 9004)
+                ? BAD_PARAM_TRANSIENT_TTL_MS : BAD_PARAM_PERM_TTL_MS;
+        rememberBadPath(sn, name, ttl);
+    }
+
+    /** 仅用于适配单子树超时：按完整前缀短暂跳过，不把普通 GPV 缺项当成子树故障。 */
+    public void rememberTimedOutProbeSubtree(String sn, String prefix) {
+        rememberBadPath(sn, prefix, BAD_PARAM_TRANSIENT_TTL_MS);
+    }
+
+    private void rememberBadPath(String sn, String name, long ttl) {
         if (badParamNames.size() >= 50_000 && !badParamNames.containsKey(sn)) {
             var it = badParamNames.keySet().iterator();
             for (int i = 0; i < 1000 && it.hasNext(); i++) {
@@ -648,8 +655,6 @@ public class ModelProfileService {
                 it.remove();
             }
         }
-        long ttl = (faultCode == 9001 || faultCode == 9002 || faultCode == 9004)
-                ? BAD_PARAM_TRANSIENT_TTL_MS : BAD_PARAM_PERM_TTL_MS;
         long exp = System.currentTimeMillis() + ttl;
         badParamNames.computeIfAbsent(sn, k -> new java.util.concurrent.ConcurrentHashMap<>()).put(name, exp);
     }

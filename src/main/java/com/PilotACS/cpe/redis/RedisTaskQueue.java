@@ -55,8 +55,9 @@ public class RedisTaskQueue {
     /** 单条消息连续遇到 BUSY 的最大回队次数（防止队列内无限 500ms 空转，超限后留库等设备下次 Inform 装载） */
     private static final int MAX_BUSY_RETRY = 6;
 
-    /** 启动回收时最多搬运条数（防止异常数据导致死循环） */
-    private static final int MAX_RECOVER = 10000;
+    /** 每轮只处理一页，避免一次回收长时间占用 Redis。 */
+    private static final int RECOVERY_BATCH_SIZE = 1000;
+    private static final long PROCESSING_LEASE_MS = 60_000L;
 
     /** 处理中队列：消费时先转移到这里，确认后删除 */
     public static final String PROCESSING_QUEUE = CpeRedisKeys.TASK_QUEUE + ":processing";
@@ -81,14 +82,39 @@ public class RedisTaskQueue {
             end
             return 0
             """, Long.class);
+    private static final DefaultRedisScript<Long> RECOVER = new DefaultRedisScript<>("""
+            local count = math.min(redis.call('LLEN', KEYS[1]), tonumber(ARGV[1]))
+            if count == 0 then return 0 end
+            -- Lua 运行期错误不回滚；移动消息前确认目标键类型正确。
+            redis.call('LLEN', KEYS[2])
+            redis.call('HLEN', KEYS[3])
+            local cutoff = tonumber(ARGV[3])
+            local startup = ARGV[4] == '1'
+            local moved = 0
+            for i = 1, count do
+              local msg = redis.call('RPOP', KEYS[1])
+              local raw = redis.call('HGET', KEYS[3], msg)
+              local since = raw and string.match(raw, '^%d+$') and tonumber(raw)
+              if startup or (raw and (not since or since < cutoff)) then
+                redis.call('LPUSH', KEYS[2], msg)
+                redis.call('HDEL', KEYS[3], msg)
+                moved = moved + 1
+              else
+                if not raw then redis.call('HSET', KEYS[3], msg, ARGV[2]) end
+                -- 尚未到期的移到队头；下轮从队尾检查其余消息。
+                redis.call('LPUSH', KEYS[1], msg)
+              end
+            end
+            return moved
+            """, Long.class);
     private final AtomicLong busyCount = new AtomicLong();
 
     private final StringRedisTemplate template;
     private final CpeProperties props;
     private final DispatchHandler handler;
 
-    /** 是否已完成启动回收 */
-    private volatile boolean recovered = false;
+    /** 首次消费时尝试立即回收一批，剩余的由定时租约扫描处理。 */
+    private boolean startupRecoveryAttempted;
     private volatile boolean stopped = false;
     private final AtomicBoolean draining = new AtomicBoolean(false);
     private final AtomicBoolean drainRequested = new AtomicBoolean(false);
@@ -219,11 +245,9 @@ public class RedisTaskQueue {
     }
 
     private void drainOnce() {
-        if (!recovered) {
-            recoverProcessing();
-            if (!recovered) {
-                return;
-            }
+        if (!startupRecoveryAttempted) {
+            startupRecoveryAttempted = true;
+            recoverProcessing(true);
         }
         int processed = 0;
         AtomicBoolean pauseBatch = new AtomicBoolean(false);
@@ -373,26 +397,8 @@ public class RedisTaskQueue {
 
     @Scheduled(fixedDelay = 30000)
     public void recoverExpired() {
-        if (stopped) {
-            return;
-        }
-        try {
-            long now = System.currentTimeMillis();
-            List<String> pending = template.opsForList().range(PROCESSING_QUEUE, 0, 999);
-            if (pending == null) {
-                return;
-            }
-            for (String msg : pending) {
-                Object since = template.opsForHash().get(PROCESSING_SINCE, msg);
-                if (since == null) {
-                    template.opsForHash().putIfAbsent(PROCESSING_SINCE, msg, String.valueOf(now));
-                } else if (now - Long.parseLong(since.toString()) > 60_000) {
-                    requeue(msg, msg);
-                }
-            }
-        } catch (Exception e) {
-            onRedisFailure(e);
-            Logs.warn(Logs.Module.CPE_PUSH, "派发租约回收失败，下轮重试", "原因", e.getMessage());
+        if (!stopped) {
+            recoverProcessing(false);
         }
     }
 
@@ -405,28 +411,20 @@ public class RedisTaskQueue {
         }
     }
 
-    /** 启动回收：把上次进程未确认的消息放回主队列 */
-    private void recoverProcessing() {
+    /** 启动时立即收回一批；定时轮转回收超时或损坏的租约。 */
+    private void recoverProcessing(boolean startup) {
         try {
-            int moved = 0;
-            List<String> pending = template.opsForList().range(PROCESSING_QUEUE, 0, MAX_RECOVER - 1);
-            if (pending != null) {
-                for (String msg : pending) {
-                    Long result = template.execute(REQUEUE,
-                            List.of(PROCESSING_QUEUE, CpeRedisKeys.TASK_QUEUE, PROCESSING_SINCE), msg, msg);
-                    if (Long.valueOf(1).equals(result)) {
-                        moved++;
-                    }
-                }
-            }
-            if (moved > 0) {
+            long now = System.currentTimeMillis();
+            Long moved = template.execute(RECOVER,
+                    List.of(PROCESSING_QUEUE, CpeRedisKeys.TASK_QUEUE, PROCESSING_SINCE),
+                    String.valueOf(RECOVERY_BATCH_SIZE), String.valueOf(now),
+                    String.valueOf(now - PROCESSING_LEASE_MS), startup ? "1" : "0");
+            if (moved != null && moved > 0) {
                 Logs.info(Logs.Module.CPE_PUSH, "已回收未确认的派发消息", "条数", moved);
             }
-            recovered = true;
-            consecutiveFailures.set(0);
         } catch (Exception e) {
             onRedisFailure(e);
-            Logs.warn(Logs.Module.CPE_PUSH, "派发消息回收失败，下轮重试", "原因", e.getMessage());
+            Logs.warn(Logs.Module.CPE_PUSH, "派发消息回收失败，等待下轮租约扫描", "原因", e.getMessage());
         }
     }
 

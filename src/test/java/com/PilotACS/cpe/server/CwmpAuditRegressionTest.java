@@ -2,10 +2,15 @@ package com.PilotACS.cpe.server;
 
 import com.PilotACS.common.exception.BusinessException;
 import com.PilotACS.cpe.config.CpeProperties;
+import com.PilotACS.cpe.model.DeviceData;
+import com.PilotACS.cpe.model.TaskRun;
 import com.PilotACS.cpe.rpc.TaskPlanner;
 import com.PilotACS.cpe.service.BusinessSnapshotService;
 import com.PilotACS.cpe.service.DispatchService;
+import com.PilotACS.cpe.service.ModelProfileService;
 import org.junit.jupiter.api.Test;
+
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -59,6 +64,27 @@ class CwmpAuditRegressionTest {
         assertFalse(BusinessSnapshotService.isSafeWanLinkOrVlanObject("VoIPLinkConfig"));
         assertFalse(BusinessSnapshotService.isSafeWanLinkOrVlanObject("LANPortVlanConfig"));
         assertFalse(BusinessSnapshotService.isSafeWanLinkOrVlanObject("WANEthernetLinkConfig.1"));
+    }
+
+    @Test
+    void adaptationResumeSkipsSubtreeThatTimedOut() {
+        String sn = "SN-PROBE-TIMEOUT";
+        String root = "InternetGatewayDevice.";
+        String wlan = root + "LANDevice.1.WLANConfiguration.";
+        String deviceInfo = root + "DeviceInfo.";
+        DeviceData data = new DeviceData();
+        data.putValue(wlan + "1.Enable", "1", "boolean", 1L);
+        data.putValue(deviceInfo + "SoftwareVersion", "V1", "string", 1L);
+        ModelProfileService profiles = new ModelProfileService(null, null, null, null, null);
+        profiles.rememberTimedOutProbeSubtree(sn, wlan);
+        Map<String, Object> row = Map.of("id", 99L, "type", TaskPlanner.TYPE_ADAPT_PROBE,
+                "exec_params_json", Map.of("resume", true));
+
+        TaskRun resumed = new TaskPlanner(new CpeProperties()).build(row, data, root, Map.of(), profiles.badParamsOf(sn));
+        var names = resumed.getSteps().stream().flatMap(step -> step.request().getNames().stream()).toList();
+
+        assertFalse(names.contains(wlan), "续跑不应重发导致空闲超时的子树");
+        assertTrue(names.contains(deviceInfo), "其他子树应继续采集");
     }
 
     @Test

@@ -1,6 +1,7 @@
 package com.PilotACS.cpe.server;
 
 import com.PilotACS.cpe.config.CpeProperties;
+import com.PilotACS.cpe.model.CpeParam;
 import com.PilotACS.cpe.model.DeviceData;
 import com.PilotACS.cpe.model.RpcRequest;
 import com.PilotACS.cpe.model.TaskRun;
@@ -16,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -146,6 +148,38 @@ class CwmpOnRpcRunningMismatchTest {
     }
 
     @Test
+    void ipFallbackLeavesBlockedWriteQueuedEvenWhenSessionEnds() {
+        CpeProperties props = new CpeProperties();
+        SessionRegistry registry = new SessionRegistry();
+        RecordingStore store = new RecordingStore();
+        TaskWaitRegistry waitRegistry = new TaskWaitRegistry(registry);
+        CwmpService svc = new CwmpService(
+                null, null, new NoopLifecycle(props), null, null, waitRegistry, null,
+                props, registry, store, null, null, null, null, null);
+
+        CwmpSession s = registry.create("SN-IP-BLOCKED").session();
+        s.setState(CwmpSession.STATE_INFORMED);
+        s.setRemoteAddr("10.0.0.22");
+        s.setModelRow(Map.of("id", 1L));
+        TaskRun write = new TaskRun();
+        write.setTaskId(203L);
+        write.setType(TaskPlanner.TYPE_SPV);
+        write.getSteps().add(new TaskRun.RpcStep(RpcRequest.spv(List.of(), "task-203"), "spv"));
+        s.getQueue().add(write);
+
+        CwmpService.Reply reply = svc.processRequest("", null, "10.0.0.22");
+
+        assertEquals(204, reply.httpStatus());
+        assertNull(s.getPending());
+        assertNull(s.getCurrent());
+        assertSame(write, s.getQueue().peek(), "未发出的写任务继续排队");
+        props.setSessionTimeoutSeconds(-1);
+        svc.endSessionBySn(s.getSn(), "测试空闲超时");
+        assertTrue(s.isEnded());
+        assertTrue(store.updates.isEmpty(), "会话结束时不得把未发送的写任务判成中断失败");
+    }
+
+    @Test
     void gpvResponseIgnoresNullAndBlankRequestNamesWithoutNpe() {
         CpeProperties props = new CpeProperties();
         SessionRegistry registry = new SessionRegistry();
@@ -177,7 +211,7 @@ class CwmpOnRpcRunningMismatchTest {
         assertEquals(204, reply.httpStatus());
         @SuppressWarnings("unchecked")
         java.util.Set<String> completed = (java.util.Set<String>) cur.getCollected().get("completedNames");
-        assertEquals(java.util.Set.of("InternetGatewayDevice.DeviceInfo.SoftwareVersion"), completed);
+        assertTrue(completed.isEmpty(), "设备返回空列表时，不应将请求路径算作已完成");
     }
 
     @Test
@@ -200,6 +234,8 @@ class CwmpOnRpcRunningMismatchTest {
         cur.setType(TaskPlanner.TYPE_REFRESH_BIZ);
         s.setCurrent(cur);
         s.setPendingPurpose("collect");
+        s.getData().loadAll(Map.of("InternetGatewayDevice.DeviceInfo.X_UNSUPPORTED_LEAF",
+                new CpeParam("InternetGatewayDevice.DeviceInfo.X_UNSUPPORTED_LEAF", "历史值", "string", false, true, 1L)));
         RpcRequest inFlight = RpcRequest.gpv(List.of(
                 "InternetGatewayDevice.DeviceInfo.SoftwareVersion",
                 "InternetGatewayDevice.DeviceInfo.X_UNSUPPORTED_LEAF"
@@ -231,5 +267,23 @@ class CwmpOnRpcRunningMismatchTest {
                 .contains("InternetGatewayDevice.DeviceInfo.X_UNSUPPORTED_LEAF"));
         assertFalse(modelProfile.badParamsOf("SN-GPV-BATCH")
                 .contains("InternetGatewayDevice.DeviceInfo.SoftwareVersion"));
+        assertEquals(Set.of("InternetGatewayDevice.DeviceInfo.SoftwareVersion"), cur.getCollected().get("completedNames"));
+        assertEquals(Boolean.TRUE, cur.getCollected().get("partial"));
+    }
+
+    @Test
+    void gpvResumeWithoutCheckpointRefetchesCachedLeavesAndSubtreePrefixes() {
+        String root = "InternetGatewayDevice.";
+        String cached = root + "DeviceInfo.SoftwareVersion";
+        String prefix = root + "ManagementServer.";
+        DeviceData data = new DeviceData();
+        data.loadAll(Map.of(cached, new CpeParam(cached, "旧版本", "string", false, true, 1L)));
+        Map<String, Object> row = Map.of("id", 99L, "type", TaskPlanner.TYPE_GPV,
+                "exec_params_json", Map.of("names", List.of(cached, prefix), "resume", true));
+
+        TaskRun resumed = new TaskPlanner(new CpeProperties()).build(row, data, root, Map.of());
+
+        assertEquals(List.of(cached, prefix), resumed.getSteps().stream()
+                .flatMap(step -> step.request().getNames().stream()).toList());
     }
 }
