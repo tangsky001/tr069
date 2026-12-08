@@ -78,7 +78,7 @@ public class DeviceData {
     }
 
     public CpeParam get(String path) {
-        return params.get(path);
+        return path == null ? null : params.get(path);
     }
 
     /** 删除对象子树并记录墓碑 */
@@ -108,12 +108,15 @@ public class DeviceData {
     }
 
     public String value(String path) {
+        if (path == null) {
+            return null;
+        }
         CpeParam p = params.get(path);
         return p == null ? null : p.value();
     }
 
     public boolean has(String path) {
-        return params.containsKey(path);
+        return path != null && params.containsKey(path);
     }
 
     public Map<String, CpeParam> all() {

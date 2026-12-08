@@ -625,6 +625,10 @@ public class CwmpService {
             RpcRequest before = s.getPending();
             applyResponse(s, msg, !ipFallback);
             if (before != null && s.getPending() == before) {
+                if (!ipFallback) {
+                    endSession(s, "收到与在飞RPC不匹配的响应("
+                            + (msg.getName() == null ? "unknown" : msg.getName()) + ")");
+                }
                 return Reply.empty(204);
             }
         }
@@ -772,12 +776,19 @@ public class CwmpService {
                     @SuppressWarnings("unchecked")
                     Set<String> completedNames = (Set<String>) cur.getCollected()
                             .computeIfAbsent("completedNames", k -> new java.util.LinkedHashSet<String>());
-                    completedNames.addAll(req.getNames());
+                    for (String name : req.getNames()) {
+                        if (name != null && !name.isBlank()) {
+                            completedNames.add(name);
+                        }
+                    }
                 }
                 if (req.getNames() != null) {
                     List<String> missing = new ArrayList<>();
                     for (String n : req.getNames()) {
-                        if (n != null && n.endsWith(".")) {
+                        if (n == null || n.isBlank()) {
+                            continue;
+                        }
+                        if (n.endsWith(".")) {
                             boolean anyUnder = msg.getResults().stream()
                                     .anyMatch(r -> r.path() != null && r.path().startsWith(n));
                             if (!anyUnder) {
@@ -788,10 +799,20 @@ public class CwmpService {
                         }
                     }
                     if (!missing.isEmpty()) {
-                        if ("collect".equals(s.getPendingPurpose()) && req.getNames().size() == 1) {
-                            String single = req.getNames().get(0);
-                            if (single != null && !single.endsWith(".") && !returnedPaths.contains(single)) {
-                                modelProfileService.rememberBadParam(s.getSn(), single);
+                        if ("collect".equals(s.getPendingPurpose())) {
+                            if (req.getNames().size() == 1) {
+                                String single = req.getNames().get(0);
+                                if (single != null && !single.isBlank() && !single.endsWith(".")
+                                        && !returnedPaths.contains(single)) {
+                                    modelProfileService.rememberBadParam(s.getSn(), single);
+                                }
+                            } else if (!returnedPaths.isEmpty()) {
+                                // 批量采集部分成功但静默漏回的叶子，按短退避(10分钟)登记，减少重复无效往返且不影响后续自愈
+                                for (String m : missing) {
+                                    if (m != null && !m.isBlank() && !m.endsWith(".") && !returnedPaths.contains(m)) {
+                                        modelProfileService.rememberBadParam(s.getSn(), m, 9002);
+                                    }
+                                }
                             }
                         }
                         Logs.debug(Logs.Module.CPE_PUSH, "设备未回报部分请求参数", "sn", s.getSn(),
@@ -881,7 +902,7 @@ public class CwmpService {
             case DELETE_OBJECT -> {
                 List<String> removed = s.getData().removeSubtree(req.getPath());
                 flushDirtyParamsQuietly(s);
-                int status = msg == null ? 0 : msg.getStatus();
+                int status = msg.getStatus();
                 completeTask(s, cur, Map.of("deleted", req.getPath(), "removedParams", removed.size(),
                         "applied", status == 0, "pendingReboot", status == 1));
             }
@@ -1964,6 +1985,8 @@ public class CwmpService {
                         "sn", s.getSn(), "原因", reason);
             }
         } finally {
+            s.setPending(null);
+            s.setCurrent(null);
             s.setEnded(true);
             s.signalWork();
             registry.remove(s);
