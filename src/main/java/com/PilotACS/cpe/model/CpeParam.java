@@ -6,7 +6,11 @@
 
 package com.PilotACS.cpe.model;
 
-/** 一个 CWMP 参数 */
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+
+/** 一个 CWMP 参数；Redis 参数树缓存按 JSON 读写，派生字段不落缓存，存量缓存里的未知字段忽略 */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public record CpeParam(String path, String value, String type, boolean object, boolean writable, long ts) {
 
     public static final long TS_UNKNOWN = 0;
@@ -21,6 +25,7 @@ public record CpeParam(String path, String value, String type, boolean object, b
         return object;
     }
 
+    @JsonIgnore
     public boolean isLeaf() {
         return !object;
     }
