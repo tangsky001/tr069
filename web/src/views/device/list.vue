@@ -1,352 +1,386 @@
 <template>
-  <div class="app-container">
-    <el-card shadow="never" class="filter-card">
-      <el-form :inline="true" :model="query" size="small">
-        <el-form-item label="序列号">
-          <el-input v-model="query.sn" placeholder="支持模糊匹配" clearable style="width:180px" />
-        </el-form-item>
-        <el-form-item label="运营商">
-          <el-select v-model="query.isp" clearable placeholder="全部" style="width:140px">
-            <el-option label="电信 CT" value="CT" />
-            <el-option label="联通 CU" value="CU" />
-            <el-option label="移动 CMCC" value="CMCC" />
-            <el-option label="广电 CBN" value="CBN" />
-            <el-option label="通用 standard" value="standard" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="设备类型">
-          <el-input v-model="query.deviceType" placeholder="如 ADSL_4+1" clearable style="width:160px" />
-        </el-form-item>
-        <el-form-item label="房间号">
-          <el-input v-model="query.roomNo" placeholder="支持模糊匹配" clearable style="width:140px" />
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" icon="el-icon-search" @click="handleSearch">查询</el-button>
-          <el-button icon="el-icon-refresh" @click="resetQuery">重置</el-button>
-        </el-form-item>
-      </el-form>
-      <div class="online-bar">
-        设备总数：<b>{{ deviceStat.total }}</b> 台
-        <span class="stat-online">在线 <b>{{ deviceStat.online }}</b></span>
-        <span class="stat-offline">离线 <b>{{ deviceStat.offline }}</b></span>
-        <span class="online-bar-sep">|</span>
-        当前在线会话：<b>{{ onlineCount }}</b> 台
-        <el-button type="text" icon="el-icon-refresh" @click="refreshOnlineBar">刷新</el-button>
-        <el-button type="text" @click="onlineVisible = true">查看明细</el-button>
-      </div>
-    </el-card>
+  <div class="app-container device-layout">
+    <div ref="mainCol" class="device-main-col">
+      <el-card ref="filterCard" shadow="never" class="filter-card">
+        <el-form :inline="true" :model="query" size="small">
+          <el-form-item label="序列号">
+            <el-input v-model="query.sn" placeholder="支持模糊匹配" clearable style="width:180px" />
+          </el-form-item>
+          <el-form-item label="运营商">
+            <el-select v-model="query.isp" clearable placeholder="全部" style="width:140px">
+              <el-option label="电信 CT" value="CT" />
+              <el-option label="联通 CU" value="CU" />
+              <el-option label="移动 CMCC" value="CMCC" />
+              <el-option label="广电 CBN" value="CBN" />
+              <el-option label="通用 standard" value="standard" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="设备类型">
+            <el-input v-model="query.deviceType" placeholder="如 ADSL_4+1" clearable style="width:160px" />
+          </el-form-item>
+          <el-form-item label="房间号">
+            <el-input v-model="query.roomNo" placeholder="支持模糊匹配" clearable style="width:140px" />
+          </el-form-item>
+          <el-form-item>
+            <el-button type="primary" icon="el-icon-search" @click="handleSearch">查询</el-button>
+            <el-button icon="el-icon-refresh" @click="resetQuery">重置</el-button>
+          </el-form-item>
+        </el-form>
+        <div class="online-bar">
+          设备总数：<b>{{ deviceStat.total }}</b> 台
+          <span class="stat-online">在线 <b>{{ deviceStat.online }}</b></span>
+          <span class="stat-offline">离线 <b>{{ deviceStat.offline }}</b></span>
+          <span class="online-bar-sep">|</span>
+          当前在线会话：<b>{{ onlineCount }}</b> 台
+          <el-button type="text" icon="el-icon-refresh" @click="refreshOnlineBar">刷新</el-button>
+          <el-button type="text" @click="onlineVisible = true">查看明细</el-button>
+        </div>
+      </el-card>
 
-    <el-table
-      v-loading="loading"
-      :data="displayList"
-      border
-      fit
-      highlight-current-row
-      style="width:100%"
-      @selection-change="handleSelectionChange"
-    >
-      <el-table-column type="selection" width="42" align="center" />
-      <!-- 设备标识：终端唯一标识（OUI-SN）为主，下面是 SN、房间号备注、
+      <el-table
+        ref="deviceTable"
+        v-loading="loading"
+        :data="displayList"
+        :height="tableHeight"
+        empty-text="暂无设备"
+        border
+        fit
+        highlight-current-row
+        style="width:100%"
+        @selection-change="handleSelectionChange"
+      >
+        <el-table-column type="selection" width="42" align="center" />
+        <!-- 设备标识：终端唯一标识（OUI-SN）为主，下面是 SN、房间号备注、
            下发进度，铭牌 MAC 压在最后一行 -->
-      <el-table-column label="设备标识" min-width="280">
-        <template slot-scope="{ row }">
-          <div class="cell-main">
-            <el-link type="primary" @click="openDetail(row)">{{ terminalId(row) }}</el-link>
-            <el-tag :type="isOnline(row) ? 'success' : 'info'" size="mini">
-              {{ isOnline(row) ? '在线' : '离线' }}
-            </el-tag>
-          </div>
-          <div class="cell-sub">
-            <span class="remark-label">SN</span>
-            <span class="cell-sn">{{ row.sn }}</span>
-          </div>
-          <!-- 下发进度：意图下发任务、本机提交的重启/恢复出厂、队列里压着的指令，都在这一行 -->
-          <div v-if="progressLines(row.sn).length" class="cell-tasks">
-            <div v-for="line in progressLines(row.sn)" :key="line.key" class="cell-task">
-              <i :class="line.icon" />
-              <span>{{ line.text }}</span>
-              <el-tag v-if="line.tag" size="mini" :type="line.status === 'running' ? 'warning' : 'info'">
-                {{ line.tag }}
+        <el-table-column label="设备标识" min-width="280">
+          <template slot-scope="{ row }">
+            <div class="cell-main">
+              <el-link type="primary" @click="openDetail(row)">{{ terminalId(row) }}</el-link>
+              <el-tag :type="isOnline(row) ? 'success' : 'info'" size="mini">
+                {{ isOnline(row) ? '在线' : '离线' }}
               </el-tag>
             </div>
-          </div>
-          <div class="cell-remark">
-            <span class="remark-label">房间号</span>
-            <span class="remark-value">{{ row.roomNo || '-' }}</span>
-            <span class="remark-label">备注</span>
-            <span class="remark-value remark-value-text">{{ row.remark || '-' }}</span>
-            <el-link type="primary" class="remark-edit" @click="openRemark(row)">修改</el-link>
-          </div>
-          <!-- 铭牌 MAC：设备标签上印的那个，取 LAN 口地址（WAN 的每条连接各有一份，会随通道变） -->
-          <div v-if="macOf(row.sn)" class="cell-mac">
-            <i class="el-icon-postcard" /> {{ macOf(row.sn) }}
-          </div>
-        </template>
-      </el-table-column>
-
-      <!-- 终端信息：厂家 / 型号 / 硬件固件版本 / PON 类型 + 光功率，独立组件承载 -->
-      <el-table-column label="终端信息" min-width="200">
-        <device-identity-cell
-          slot="header"
-          mode="header"
-          :sort-key="sortKey"
-          :sort-order="sortOrder"
-          :optic-filter="opticFilter"
-          @sort="sortBy"
-          @update:opticFilter="v => opticFilter = v"
-        />
-        <template slot-scope="{ row }">
-          <device-identity-cell :row="row" :biz="bizOf(row.sn)" />
-        </template>
-      </el-table-column>
-
-      <el-table-column label="业务状态" align="center">
-        <el-table-column label="WAN 连接" min-width="165">
-          <template slot-scope="{ row }">
-            <el-link
-              v-if="wanList(row.sn).length"
-              type="primary"
-              @click="openWanParams(row.sn)"
-            >
-              <el-tag type="primary" size="mini" class="wan-count">{{ wanList(row.sn).length }}</el-tag>
-              <span>条 WAN 连接</span>
-            </el-link>
-            <span v-else class="cell-empty">-</span>
-            <!-- LAN 网口：设备申报几个口就列几个，插线绿色、未插灰色，紧跟在 WAN 连接下面 -->
-            <div v-if="lanList(row.sn).length" class="lan-list-bar">
-              <div
-                v-for="item in lanList(row.sn)"
-                :key="item.path"
-                class="lan-list-chip"
-                :class="{ 'lan-list-up': item.connected }"
-                :title="lanPortTip(item)"
-              >
-                <svg class="lan-list-icon" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-                  <rect x="3" y="8" width="18" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8" />
-                  <line x1="7" y1="8" x2="7" y2="4" stroke="currentColor" stroke-width="1.5" />
-                  <line x1="12" y1="8" x2="12" y2="4" stroke="currentColor" stroke-width="1.5" />
-                  <line x1="17" y1="8" x2="17" y2="4" stroke="currentColor" stroke-width="1.5" />
-                </svg>
-                <span class="lan-list-label">LAN{{ item.instance }}</span>
-              </div>
+            <div class="cell-sub">
+              <span class="remark-label">SN</span>
+              <span class="cell-sn">{{ row.sn }}</span>
             </div>
-            <!-- 机型适配入口：未适配的给适配入口，已适配的给绿标 -->
-            <div v-if="!adaptOf(row.sn).adapted" class="adapt-line">
-              <el-button v-if="canModelManage" type="text" size="mini" class="adapt-btn" @click="openAdapt(row)">
-                <i class="el-icon-cpu" /> 适配
-              </el-button>
-            </div>
-            <div v-else class="adapt-line">
-              <span class="adapt-ok"><i class="el-icon-circle-check" /> 已适配</span>
-            </div>
-          </template>
-        </el-table-column>
-        <el-table-column label="WIFI 信息" min-width="160">
-          <template slot-scope="{ row }">
-            <template v-if="enabledWifiList(row.sn).length">
-              <div class="wifi-list-band-row">
-                <span class="wifi-list-band-label">2.4G:</span>
-                <template v-if="enabledWifi24(row.sn).length">
-                  <el-tag
-                    v-for="item in enabledWifi24(row.sn)"
-                    :key="item.path"
-                    size="mini"
-                    class="wifi-tag wifi-tag-editable"
-                    @click.native="openWifiEdit(row, item)"
-                  >{{ item.params.SSID || '-' }}</el-tag>
-                </template>
-                <span v-else class="cell-empty">-</span>
-              </div>
-              <div class="wifi-list-band-row">
-                <span class="wifi-list-band-label">5.8G:</span>
-                <template v-if="enabledWifi58(row.sn).length">
-                  <el-tag
-                    v-for="item in enabledWifi58(row.sn)"
-                    :key="item.path"
-                    size="mini"
-                    class="wifi-tag wifi-tag-editable"
-                    @click.native="openWifiEdit(row, item)"
-                  >{{ item.params.SSID || '-' }}</el-tag>
-                </template>
-                <span v-else class="cell-empty">-</span>
-              </div>
-            </template>
-            <span v-else class="cell-empty">-</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="SIP 信息" min-width="150">
-          <template slot-scope="{ row }">
-            <template v-if="sipList(row.sn).length">
-              <!-- 每一路 SIP 都能点开看全部参数：只读本地快照，不发任何 RPC，
-                   不会唤醒设备（以前这一列是死的，点什么都没反应） -->
-              <div
-                v-for="item in sipList(row.sn)"
-                :key="item.path"
-                class="biz-row sip-row"
-                title="点击查看该路 SIP 的全部参数"
-                @click="openSipParams(row.sn, item)"
-              >
-                <el-tag size="mini" :type="sipTagType(item)">
-                  {{ item.statusText }}
+            <!-- 下发进度：意图下发任务、本机提交的重启/恢复出厂、队列里压着的指令，都在这一行 -->
+            <div v-if="progressLines(row.sn).length" class="cell-tasks">
+              <div v-for="line in progressLines(row.sn)" :key="line.key" class="cell-task">
+                <i :class="line.icon" />
+                <span>{{ line.text }}</span>
+                <el-tag v-if="line.tag" size="mini" :type="line.status === 'running' ? 'warning' : 'info'">
+                  {{ line.tag }}
                 </el-tag>
-                <span class="biz-name">{{ item.number }}</span>
               </div>
-            </template>
-            <span v-else class="cell-empty">-</span>
+            </div>
+            <div class="cell-remark">
+              <span class="remark-label">房间号</span>
+              <span class="remark-value">{{ row.roomNo || '-' }}</span>
+              <span class="remark-label">备注</span>
+              <span class="remark-value remark-value-text">{{ row.remark || '-' }}</span>
+              <el-link type="primary" class="remark-edit" @click="openRemark(row)">修改</el-link>
+            </div>
+            <!-- 铭牌 MAC：设备标签上印的那个，取 LAN 口地址（WAN 的每条连接各有一份，会随通道变） -->
+            <!-- 机型参数：开源版不提供本地适配，未收录的型号只能从云端已审核机型库下载 -->
+            <div class="cell-model">
+              <el-tag :type="row.adapted ? 'success' : 'warning'" size="mini">
+                {{ row.adapted ? '机型参数已就绪' : '机型参数未下载' }}
+              </el-tag>
+              <el-link
+                v-if="canDeviceManage && (!row.adapted || row.adaptedSource === 'cloud')"
+                type="primary"
+                class="remark-edit"
+                :disabled="modelSyncing === row.sn"
+                @click="syncModelFromCloud(row)"
+              >{{ modelSyncing === row.sn ? '下载中…' : (row.adapted ? '刷新云端参数' : '从云端下载参数') }}</el-link>
+            </div>
+            <div v-if="macOf(row.sn)" class="cell-mac">
+              <i class="el-icon-postcard" /> {{ macOf(row.sn) }}
+            </div>
           </template>
         </el-table-column>
-        <el-table-column label="设备状态" width="80" align="center">
-          <template slot-scope="{ row }">
-            <el-tag :type="isOnline(row) ? 'success' : 'danger'" size="mini">
-              {{ isOnline(row) ? '在线' : '离线' }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <!-- 运行信息：运行时长 / 加入时间 / 最后汇报时间 / 汇报IP，取代原先独立的「上报的IP」列 -->
-        <el-table-column label="运行信息" min-width="180">
-          <device-runtime-cell
+
+        <!-- 终端信息：厂家 / 型号 / 硬件固件版本 / PON 类型 + 光功率，独立组件承载 -->
+        <el-table-column label="终端信息" min-width="200">
+          <device-identity-cell
             slot="header"
             mode="header"
             :sort-key="sortKey"
             :sort-order="sortOrder"
+            :optic-filter="opticFilter"
             @sort="sortBy"
+            @update:opticFilter="v => opticFilter = v"
           />
           <template slot-scope="{ row }">
-            <device-runtime-cell :row="row" :biz="bizOf(row.sn)" />
+            <device-identity-cell :row="row" :biz="bizOf(row.sn)" />
           </template>
         </el-table-column>
-      </el-table-column>
 
-      <el-table-column label="操作" width="200" fixed="right">
-        <template slot-scope="{ row }">
-          <el-dropdown trigger="click" size="mini" @command="cmd => handleDeviceCommand(cmd, row)">
-            <el-button type="text" size="mini">
-              业务/操作<i class="el-icon-arrow-down el-icon--right" />
-            </el-button>
-            <el-dropdown-menu slot="dropdown">
-              <!-- 查业务信息是读；往下三条都会真的动设备，没有写权限就别摆出来 -->
-              <el-dropdown-item command="business" icon="el-icon-connection">业务信息</el-dropdown-item>
-              <el-dropdown-item v-if="canDeviceManage" command="probe" icon="el-icon-search">诊断(GetRPCMethods)</el-dropdown-item>
-              <el-dropdown-item v-if="canDeviceManage" command="reboot" icon="el-icon-refresh-right" divided>重启设备</el-dropdown-item>
-              <el-dropdown-item v-if="canDeviceManage" command="factoryReset" icon="el-icon-delete">恢复出厂</el-dropdown-item>
-            </el-dropdown-menu>
-          </el-dropdown>
-        </template>
-      </el-table-column>
-    </el-table>
+        <el-table-column label="业务状态" align="center">
+          <el-table-column label="WAN 连接" width="140">
+            <template slot-scope="{ row }">
+              <el-link
+                v-if="wanList(row.sn).length"
+                type="primary"
+                @click="openWanParams(row.sn)"
+              >
+                <el-tag type="primary" size="mini" class="wan-count">{{ wanList(row.sn).length }}</el-tag>
+                <span>条 WAN 连接</span>
+              </el-link>
+              <span v-else class="cell-empty">-</span>
+              <!-- LAN 网口：设备申报几个口就列几个，插线绿色、未插灰色，紧跟在 WAN 连接下面 -->
+              <div v-if="lanList(row.sn).length" class="lan-list-bar">
+                <div
+                  v-for="item in lanList(row.sn)"
+                  :key="item.path"
+                  class="lan-list-chip"
+                  :class="{ 'lan-list-up': item.connected }"
+                  :title="lanPortTip(item)"
+                >
+                  <svg class="lan-list-icon" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                    <rect x="3" y="8" width="18" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8" />
+                    <line x1="7" y1="8" x2="7" y2="4" stroke="currentColor" stroke-width="1.5" />
+                    <line x1="12" y1="8" x2="12" y2="4" stroke="currentColor" stroke-width="1.5" />
+                    <line x1="17" y1="8" x2="17" y2="4" stroke="currentColor" stroke-width="1.5" />
+                  </svg>
+                  <span class="lan-list-label">{{ item.name || ('LAN' + item.instance) }}</span>
+                </div>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="WIFI 信息" width="140">
+            <template slot-scope="{ row }">
+              <template v-if="enabledWifiList(row.sn).length">
+                <div class="wifi-list-band-row">
+                  <span class="wifi-list-band-label">2.4G:</span>
+                  <template v-if="enabledWifi24(row.sn).length">
+                    <el-tag
+                      v-for="item in enabledWifi24(row.sn)"
+                      :key="item.path"
+                      size="mini"
+                      class="wifi-tag wifi-tag-editable"
+                      @click.native="openWifiEdit(row, item)"
+                    >{{ item.params.SSID || '-' }}</el-tag>
+                  </template>
+                  <span v-else class="cell-empty">-</span>
+                </div>
+                <div class="wifi-list-band-row">
+                  <span class="wifi-list-band-label">5.8G:</span>
+                  <template v-if="enabledWifi58(row.sn).length">
+                    <el-tag
+                      v-for="item in enabledWifi58(row.sn)"
+                      :key="item.path"
+                      size="mini"
+                      class="wifi-tag wifi-tag-editable"
+                      @click.native="openWifiEdit(row, item)"
+                    >{{ item.params.SSID || '-' }}</el-tag>
+                  </template>
+                  <span v-else class="cell-empty">-</span>
+                </div>
+              </template>
+              <span v-else class="cell-empty">-</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="终端连接" width="112" align="center">
+            <template slot-scope="{ row }">
+              <div
+                v-if="hasBizClientData(row.sn)"
+                class="client-stat-cell"
+                :title="clientStatsTip(row.sn)"
+                @click="openBusiness(row.sn)"
+              >
+                <el-tag size="mini" :type="clientStatsOf(row.sn).wifiCount > 0 ? 'success' : 'info'" class="client-stat-tag">
+                  WiFi {{ clientStatsOf(row.sn).wifiCount }}
+                </el-tag>
+                <el-tag size="mini" :type="clientStatsOf(row.sn).lanCount > 0 ? 'primary' : 'info'" class="client-stat-tag">
+                  LAN {{ clientStatsOf(row.sn).lanCount }}
+                </el-tag>
+              </div>
+              <span v-else class="cell-empty">-</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="SIP 信息" width="140">
+            <template slot-scope="{ row }">
+              <template v-if="sipList(row.sn).length">
+                <!-- 每一路 SIP 都能点开看全部参数：只读本地快照，不发任何 RPC，
+                   不会唤醒设备（以前这一列是死的，点什么都没反应） -->
+                <div
+                  v-for="item in sipList(row.sn)"
+                  :key="item.path"
+                  class="biz-row sip-row"
+                  title="点击查看该路 SIP 的全部参数"
+                  @click="openSipParams(row.sn, item)"
+                >
+                  <el-tag size="mini" :type="sipTagType(item)">
+                    {{ item.statusText }}
+                  </el-tag>
+                  <span class="biz-name">{{ showVal(item.number) }}</span>
+                </div>
+              </template>
+              <span v-else class="cell-empty">-</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="设备状态" width="80" align="center">
+            <template slot-scope="{ row }">
+              <el-tag :type="isOnline(row) ? 'success' : 'danger'" size="mini">
+                {{ isOnline(row) ? '在线' : '离线' }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <!-- 运行信息：运行时长 / 加入时间 / 最后汇报时间 / 汇报IP，取代原先独立的「上报的IP」列 -->
+          <el-table-column label="运行信息" min-width="160">
+            <device-runtime-cell
+              slot="header"
+              mode="header"
+              :sort-key="sortKey"
+              :sort-order="sortOrder"
+              @sort="sortBy"
+            />
+            <template slot-scope="{ row }">
+              <device-runtime-cell :row="row" :biz="bizOf(row.sn)" />
+            </template>
+          </el-table-column>
+        </el-table-column>
 
-    <el-pagination
-      class="pager"
-      :current-page.sync="query.page"
-      :page-size.sync="query.size"
-      :page-sizes="[10, 20, 50, 100]"
-      :total="total"
-      layout="total, sizes, prev, pager, next, jumper"
-      @size-change="handleSearch"
-      @current-change="load"
-    />
+        <el-table-column label="操作" width="160" fixed="right">
+          <template slot-scope="{ row }">
+            <el-dropdown trigger="click" size="mini" @command="cmd => handleDeviceCommand(cmd, row)">
+              <el-button type="text" size="mini">
+                业务/操作<i class="el-icon-arrow-down el-icon--right" />
+              </el-button>
+              <el-dropdown-menu slot="dropdown">
+                <!-- 查业务信息是读；往下三条都会真的动设备，没有写权限就别摆出来 -->
+                <el-dropdown-item command="business" icon="el-icon-connection">业务信息</el-dropdown-item>
+                <el-dropdown-item v-if="canDeviceManage" command="probe" icon="el-icon-search">诊断(GetRPCMethods)</el-dropdown-item>
+                <el-dropdown-item v-if="canDeviceManage" command="reboot" icon="el-icon-refresh-right" divided>重启设备</el-dropdown-item>
+                <el-dropdown-item v-if="canDeviceManage" command="factoryReset" icon="el-icon-delete">恢复出厂</el-dropdown-item>
+              </el-dropdown-menu>
+            </el-dropdown>
+          </template>
+        </el-table-column>
+      </el-table>
 
-    <!-- 右下角批量操作工具条 -->
-    <div class="batch-bar">
-      <span class="batch-label">模版关键字</span>
-      <el-select
-        v-model="selectedTemplate"
-        filterable
-        clearable
-        placeholder="== 业务模版 =="
-        size="small"
-        style="width:160px"
-      >
-        <el-option-group v-if="bizTemplates.length" label="== 业务模板 ==">
-          <el-option
-            v-for="b in bizTemplates"
-            :key="'biz-' + b.template.id"
-            :label="b.template.name"
-            :value="'biz-' + b.template.id"
-          >
-            <span>{{ b.template.name }}</span>
-            <span class="member-hint">{{ (b.items || []).length }} 个成员</span>
-          </el-option>
-        </el-option-group>
-        <el-option-group label="== 配置模板 ==">
-          <el-option
-            v-for="t in templates"
-            :key="'cfg-' + t.id"
-            :label="t.name"
-            :value="'cfg-' + t.id"
-          >
-            <span>{{ t.name }}</span>
-            <span class="member-hint">{{ t.categoryLabel || t.category }}</span>
-          </el-option>
-        </el-option-group>
-      </el-select>
-      <!-- 批量操作条上每个按钮各管各的权限：能看台账不等于能重启设备 -->
-      <el-button
-        v-if="canDeviceManage"
-        size="small"
-        type="primary"
-        plain
-        @click="batchDispatchTemplate"
-      >批量下发模版</el-button>
+      <el-pagination
+        ref="pager"
+        class="pager"
+        :current-page.sync="query.page"
+        :page-size.sync="query.size"
+        :page-sizes="[10, 20, 50, 100]"
+        :total="total"
+        layout="total, sizes, prev, pager, next, jumper"
+        @size-change="handleSearch"
+        @current-change="load"
+      />
 
-      <el-dropdown v-if="canWorklistManage" trigger="click" @command="cmd => handleBatchCommand(cmd)">
-        <el-button size="small">一键下发<i class="el-icon-caret-top el-icon--right" /></el-button>
-        <el-dropdown-menu slot="dropdown">
-          <el-dropdown-item command="worklist-record" icon="el-icon-tickets">工单记录</el-dropdown-item>
-          <el-dropdown-item command="worklist-batch" icon="el-icon-s-order" divided>批量开通业务</el-dropdown-item>
-          <el-dropdown-item command="worklist-repair" icon="el-icon-s-tools">批量检修任务</el-dropdown-item>
-        </el-dropdown-menu>
-      </el-dropdown>
+      <!-- 右下角批量操作工具条 -->
+      <div ref="batchBar" class="batch-bar">
+        <span v-if="selection.length" class="batch-selection-chip">
+          <el-tag size="mini" type="primary">已选 {{ selection.length }} 台</el-tag>
+          <el-button type="text" size="mini" class="batch-clear-btn" @click="clearTableSelection">清空勾选</el-button>
+        </span>
+        <span class="batch-label">模版关键字</span>
+        <el-select
+          v-model="selectedTemplate"
+          filterable
+          clearable
+          placeholder="== 业务模版 =="
+          size="small"
+          style="width:160px"
+        >
+          <el-option-group v-if="bizTemplates.length" label="== 业务模板 ==">
+            <el-option
+              v-for="b in bizTemplates"
+              :key="'biz-' + b.template.id"
+              :label="b.template.name"
+              :value="'biz-' + b.template.id"
+            >
+              <span>{{ b.template.name }}</span>
+              <span class="member-hint">{{ (b.items || []).length }} 个成员</span>
+            </el-option>
+          </el-option-group>
+          <el-option-group label="== 配置模板 ==">
+            <el-option
+              v-for="t in templates"
+              :key="'cfg-' + t.id"
+              :label="t.name"
+              :value="'cfg-' + t.id"
+            >
+              <span>{{ t.name }}</span>
+              <span class="member-hint">{{ t.categoryLabel || t.category }}</span>
+            </el-option>
+          </el-option-group>
+        </el-select>
+        <!-- 批量操作条上每个按钮各管各的权限：能看台账不等于能重启设备 -->
+        <el-button
+          v-if="canDeviceManage"
+          size="small"
+          type="primary"
+          plain
+          :loading="bizBatchSubmitting"
+          :disabled="bizBatchSubmitting || bizBatchPolling"
+          @click="batchDispatchTemplate"
+        >批量下发模版</el-button>
 
-      <el-dropdown v-if="canDeviceManage" trigger="click" @command="cmd => handleBatchCommand(cmd)">
-        <el-button size="small">更多...<i class="el-icon-caret-top el-icon--right" /></el-button>
-        <el-dropdown-menu slot="dropdown">
-          <el-dropdown-item command="query-admin-pwd">查询超管密码</el-dropdown-item>
-          <el-dropdown-item command="set-admin-pwd">设置超管密码</el-dropdown-item>
-          <el-dropdown-item command="query-telnet" divided>开启/查询 Telnet</el-dropdown-item>
-          <el-dropdown-item command="close-telnet">关闭 Telnet</el-dropdown-item>
-          <el-dropdown-item command="open-wan-access" divided>开启 WAN 侧访问</el-dropdown-item>
-          <el-dropdown-item command="close-wan-access">关闭 WAN 侧访问</el-dropdown-item>
-          <el-dropdown-item command="toggle-wifi">一键开启/关闭 WiFi</el-dropdown-item>
-          <el-dropdown-item command="disable-sip">禁用 SIP 电话</el-dropdown-item>
-          <el-dropdown-item command="del-wans">删除所有WAN连接(TR069除外)</el-dropdown-item>
-          <el-dropdown-item command="unlock-net">解除上网限制(将重启光猫)</el-dropdown-item>
-          <el-dropdown-item command="diagnose">诊断测试</el-dropdown-item>
-          <el-dropdown-item command="clear-cache">删除设备缓存</el-dropdown-item>
-          <el-dropdown-item command="mark-swap">标记并置换光猫</el-dropdown-item>
-          <el-dropdown-item command="factory-clear" divided>恢复出厂并清零（不再接受汇报）</el-dropdown-item>
-          <el-dropdown-item command="factory-reset">恢复出厂配置</el-dropdown-item>
-          <el-dropdown-item command="deep-factory-reset">深度恢复出厂</el-dropdown-item>
-          <el-dropdown-item command="deep-factory-clear">深度恢复出厂并清零（不再接受汇报）</el-dropdown-item>
-        </el-dropdown-menu>
-      </el-dropdown>
+        <el-dropdown v-if="canWorklistManage" trigger="click" @command="cmd => handleBatchCommand(cmd)">
+          <el-button size="small">一键下发<i class="el-icon-caret-top el-icon--right" /></el-button>
+          <el-dropdown-menu slot="dropdown">
+            <el-dropdown-item command="worklist-record" icon="el-icon-tickets">工单记录</el-dropdown-item>
+            <el-dropdown-item command="worklist-batch" icon="el-icon-s-order" divided>批量开通业务</el-dropdown-item>
+            <el-dropdown-item command="worklist-repair" icon="el-icon-s-tools">批量检修任务</el-dropdown-item>
+          </el-dropdown-menu>
+        </el-dropdown>
 
-      <el-dropdown v-if="canDeviceManage" trigger="click" @command="cmd => handleAdvancedCommand(cmd)">
-        <el-button size="small">高级...<i class="el-icon-caret-top el-icon--right" /></el-button>
-        <el-dropdown-menu slot="dropdown">
-          <el-dropdown-item command="export">导出设备</el-dropdown-item>
-          <el-dropdown-item command="custom-param">下发自定义 TR069 参数值</el-dropdown-item>
-          <el-dropdown-item command="debug">调试指令</el-dropdown-item>
-          <el-dropdown-item command="telnet">执行 Telnet 命令</el-dropdown-item>
-          <el-dropdown-item command="strip-ssid">去除 WiFi SSID 前缀</el-dropdown-item>
-          <el-dropdown-item command="fix-sip">修复 SIP 注册错误</el-dropdown-item>
-          <el-dropdown-item command="fix-bridge">修复 Internet 桥接/DHCP 透传</el-dropdown-item>
-          <el-dropdown-item command="export-config">导出配置文件</el-dropdown-item>
-          <el-dropdown-item command="clone-config">克隆配置文件</el-dropdown-item>
-          <el-dropdown-item command="force-report">强制上报/上线</el-dropdown-item>
-          <el-dropdown-item command="refresh">刷新状态</el-dropdown-item>
-        </el-dropdown-menu>
-      </el-dropdown>
+        <el-dropdown v-if="canDeviceManage" trigger="click" @command="cmd => handleBatchCommand(cmd)">
+          <el-button size="small">更多...<i class="el-icon-caret-top el-icon--right" /></el-button>
+          <el-dropdown-menu slot="dropdown">
+            <el-dropdown-item command="query-admin-pwd">查询超管密码</el-dropdown-item>
+            <el-dropdown-item command="set-admin-pwd">设置超管密码</el-dropdown-item>
+            <el-dropdown-item command="query-telnet" divided>开启/查询 Telnet</el-dropdown-item>
+            <el-dropdown-item command="close-telnet">关闭 Telnet</el-dropdown-item>
+            <el-dropdown-item command="open-wan-access" divided>开启 WAN 侧访问</el-dropdown-item>
+            <el-dropdown-item command="close-wan-access">关闭 WAN 侧访问</el-dropdown-item>
+            <el-dropdown-item command="toggle-wifi">一键开启/关闭 WiFi</el-dropdown-item>
+            <el-dropdown-item command="disable-sip">禁用 SIP 电话</el-dropdown-item>
+            <el-dropdown-item command="del-wans">删除所有WAN连接(TR069除外)</el-dropdown-item>
+            <el-dropdown-item command="unlock-net">解除上网限制(将重启光猫)</el-dropdown-item>
+            <el-dropdown-item command="diagnose">诊断测试</el-dropdown-item>
+            <el-dropdown-item command="clear-cache">删除设备缓存</el-dropdown-item>
+            <el-dropdown-item command="mark-swap">标记并置换光猫</el-dropdown-item>
+            <el-dropdown-item command="factory-clear" divided>恢复出厂并清零（不再接受汇报）</el-dropdown-item>
+            <el-dropdown-item command="factory-reset">恢复出厂配置</el-dropdown-item>
+            <el-dropdown-item command="deep-factory-reset">深度恢复出厂</el-dropdown-item>
+            <el-dropdown-item command="deep-factory-clear">深度恢复出厂并清零（不再接受汇报）</el-dropdown-item>
+          </el-dropdown-menu>
+        </el-dropdown>
 
-      <el-dropdown v-if="canOltManage" trigger="click" @command="cmd => handleOltCommand(cmd)">
-        <el-button size="small">OLT融合管理<i class="el-icon-caret-top el-icon--right" /></el-button>
-        <el-dropdown-menu slot="dropdown">
-          <el-dropdown-item command="olt-mgr" icon="el-icon-s-platform">OLT/ONU 管理</el-dropdown-item>
-          <el-dropdown-item command="olt-topo" icon="el-icon-share" divided>OLT 拓扑（开发中）</el-dropdown-item>
-        </el-dropdown-menu>
-      </el-dropdown>
+        <el-dropdown v-if="canDeviceManage" trigger="click" @command="cmd => handleAdvancedCommand(cmd)">
+          <el-button size="small">高级...<i class="el-icon-caret-top el-icon--right" /></el-button>
+          <el-dropdown-menu slot="dropdown">
+            <el-dropdown-item command="export">导出设备</el-dropdown-item>
+            <el-dropdown-item command="custom-param">下发自定义 TR069 参数值</el-dropdown-item>
+            <el-dropdown-item command="debug">调试指令</el-dropdown-item>
+            <el-dropdown-item command="telnet">执行 Telnet 命令</el-dropdown-item>
+            <el-dropdown-item command="strip-ssid">去除 WiFi SSID 前缀</el-dropdown-item>
+            <el-dropdown-item command="fix-sip">修复 SIP 注册错误</el-dropdown-item>
+            <el-dropdown-item command="fix-bridge">修复 Internet 桥接/DHCP 透传</el-dropdown-item>
+            <el-dropdown-item command="export-config">导出配置文件</el-dropdown-item>
+            <el-dropdown-item command="clone-config">克隆配置文件</el-dropdown-item>
+            <el-dropdown-item command="force-report">强制上报/上线</el-dropdown-item>
+            <el-dropdown-item command="refresh">刷新状态</el-dropdown-item>
+          </el-dropdown-menu>
+        </el-dropdown>
 
-      <el-button v-if="canDeviceManage" size="small" type="warning" plain @click="batchReboot">重启</el-button>
+        <el-dropdown v-if="canOltManage" trigger="click" @command="cmd => handleOltCommand(cmd)">
+          <el-button size="small">OLT融合管理<i class="el-icon-caret-top el-icon--right" /></el-button>
+          <el-dropdown-menu slot="dropdown">
+            <el-dropdown-item command="olt-mgr" icon="el-icon-s-platform">OLT/ONU 管理</el-dropdown-item>
+            <el-dropdown-item command="olt-topo" icon="el-icon-share" divided>OLT 拓扑（开发中）</el-dropdown-item>
+          </el-dropdown-menu>
+        </el-dropdown>
+
+        <el-button v-if="canDeviceManage" size="small" type="warning" plain @click="batchReboot">重启</el-button>
+      </div>
     </div>
 
     <!-- 下发自定义 TR069 参数弹窗 -->
@@ -400,7 +434,7 @@
     </el-dialog>
 
     <!-- 查询超管账号密码弹窗：每台设备一行，多路账号展开看 -->
-    <el-dialog title="超级管理员账号密码" :visible.sync="adminPwdVisible" width="960px">
+    <el-dialog title="超级管理员账号密码" :visible.sync="adminPwdVisible" width="960px" @close="onAdminPwdDialogClose">
       <el-table v-loading="adminPwdLoading" :data="adminPwdRows" border size="small" max-height="480">
         <el-table-column type="expand">
           <template slot-scope="{ row }">
@@ -433,6 +467,51 @@
       <span slot="footer">
         <el-button type="primary" :loading="adminPwdLoading" @click="reloadAdminPwd">重新查询</el-button>
         <el-button @click="adminPwdVisible = false">关闭</el-button>
+      </span>
+    </el-dialog>
+
+    <!-- Telnet 状态与账号密码弹窗：未开启会自动开启并读取默认账号密码 -->
+    <el-dialog title="Telnet 状态与账号密码" :visible.sync="telnetVisible" width="1040px" @close="onTelnetDialogClose">
+      <el-table v-loading="telnetLoading" :data="telnetRows" border size="small" max-height="480">
+        <el-table-column label="序列号" prop="sn" min-width="175" fixed="left" show-overflow-tooltip />
+        <el-table-column label="状态" width="95">
+          <template slot-scope="{ row }">
+            <el-tag size="mini" :type="telnetTagType(row)">{{ telnetStatusText(row) }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="Telnet" width="90" align="center">
+          <template slot-scope="{ row }">
+            <el-tag v-if="row.enabled === true" size="mini" type="success">已开启</el-tag>
+            <el-tag v-else-if="row.enabled === false" size="mini" type="info">已关闭</el-tag>
+            <span v-else>-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="账号" prop="username" min-width="120" show-overflow-tooltip>
+          <template slot-scope="{ row }">{{ row.username || '-' }}</template>
+        </el-table-column>
+        <el-table-column label="密码" min-width="180" show-overflow-tooltip>
+          <template slot-scope="{ row }">
+            <span v-if="row.password">{{ telnetPwdShow ? row.password : '••••••' }}</span>
+            <span v-else>-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="端口" prop="port" width="70">
+          <template slot-scope="{ row }">{{ row.port || '-' }}</template>
+        </el-table-column>
+        <el-table-column label="参数路径" min-width="240" show-overflow-tooltip>
+          <template slot-scope="{ row }">{{ row.path || '-' }}</template>
+        </el-table-column>
+        <el-table-column label="说明" min-width="200" show-overflow-tooltip>
+          <template slot-scope="{ row }">{{ telnetHint(row) }}</template>
+        </el-table-column>
+      </el-table>
+      <div class="admin-pwd-tip" :class="{ 'admin-pwd-tip-warn': telnetHasNoResult }">{{ telnetTip }}</div>
+      <span slot="footer">
+        <el-button type="text" @click="telnetPwdShow = !telnetPwdShow">{{ telnetPwdShow ? '隐藏密码' : '显示密码' }}</el-button>
+        <el-button type="success" plain :loading="telnetLoading" :disabled="!telnetCanEnable" @click="batchTelnetSwitch(true)">全部开启</el-button>
+        <el-button type="danger" plain :loading="telnetLoading" :disabled="!telnetCanDisable" @click="batchTelnetSwitch(false)">全部关闭</el-button>
+        <el-button type="primary" :loading="telnetLoading" @click="reloadTelnet">重新查询</el-button>
+        <el-button @click="telnetVisible = false">关闭</el-button>
       </span>
     </el-dialog>
 
@@ -481,6 +560,26 @@
             {{ item.statusText }}
           </el-tag>
           <span v-if="item.uptimeText" class="wan-uptime">{{ item.uptimeText }}</span>
+          <span v-if="isTr069Wan(item)" class="wan-head-actions">
+            <el-tag size="mini" type="warning">TR069 保护</el-tag>
+          </span>
+          <span v-else-if="canDeviceManage" class="wan-head-actions">
+            <el-button
+              type="text"
+              size="mini"
+              icon="el-icon-edit"
+              :disabled="wanOperatingPath === item.path"
+              @click="openWanEdit(wanDialogSn, item)"
+            >修改</el-button>
+            <el-button
+              type="text"
+              size="mini"
+              icon="el-icon-delete"
+              class="wan-del-btn"
+              :loading="wanOperatingPath === item.path"
+              @click="confirmDeleteWan(wanDialogSn, item)"
+            >删除</el-button>
+          </span>
         </div>
         <div class="wan-param-row">
           <span class="k">连接模式/地址类型:</span>
@@ -489,6 +588,7 @@
             <el-tag v-if="item.ipProtocol" size="mini" :type="ipTagType(item.ipProtocol)">
               {{ item.ipProtocol }}
             </el-tag>
+            <el-tag v-if="item.addrType" size="mini" type="info">{{ item.addrType }}</el-tag>
             <el-tag v-if="item.mtu" size="mini" type="info">MTU/{{ item.mtu }}</el-tag>
           </span>
         </div>
@@ -506,7 +606,7 @@
         </div>
         <div class="wan-param-row">
           <span class="k">VLAN ID:</span>
-          <span class="v v-strong">{{ showVal(item.params.VLANIDMark) }}</span>
+          <span class="v v-strong">{{ showVal(item.vlanId) }}</span>
         </div>
         <div class="wan-param-row">
           <span class="k">IP地址/子网掩码:</span>
@@ -533,12 +633,98 @@
         </el-collapse>
       </el-card>
       <span slot="footer">
-        <span class="snapshot-tip">以上为本地快照，未唤醒设备</span>
+        <span class="snapshot-tip">点击单条 WAN 右上角可直接修改或删除（TR069 管理通道受保护）</span>
         <el-button @click="wanVisible = false">关闭</el-button>
       </span>
     </el-dialog>
 
-    <!-- SIP 语音：与「编辑 WLAN」同款——点开就是表单，点下发 = 提交一张 SIP 工单 -->
+    <!-- 单条 WAN 连接修改弹窗：就地修改，不影响其他 WAN，端口绑定自动跨 WAN 互斥解绑 -->
+    <el-dialog
+      :title="'修改 WAN 连接 - ' + wanEditForm.title"
+      :visible.sync="wanEditVisible"
+      width="620px"
+      top="6vh"
+      append-to-body
+    >
+      <el-form label-width="110px" size="small">
+        <el-form-item label="连接路径">
+          <span class="sn-text">{{ wanEditForm.path }}</span>
+        </el-form-item>
+        <el-form-item label="启用状态">
+          <el-switch v-model="wanEditForm.enabled" active-text="启用" inactive-text="停用" />
+        </el-form-item>
+        <el-form-item label="业务模式">
+          <el-select v-model="wanEditForm.serviceList" filterable allow-create placeholder="选择或输入业务模式" style="width:100%">
+            <el-option label="INTERNET" value="INTERNET" />
+            <el-option label="IPTV" value="IPTV" />
+            <el-option label="VOIP" value="VOIP" />
+            <el-option label="OTHER" value="OTHER" />
+            <el-option label="INTERNET,IPTV" value="INTERNET,IPTV" />
+            <el-option label="INTERNET,VOIP" value="INTERNET,VOIP" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="VLAN ID">
+          <el-input v-model="wanEditForm.vlanId" placeholder="1~4094，填 0 或留空表示无 VLAN" />
+        </el-form-item>
+        <el-form-item label="802.1p 优先级">
+          <el-input v-model="wanEditForm.vlanPriority" placeholder="0~7，留空表示不修改" />
+        </el-form-item>
+        <el-form-item label="绑定端口">
+          <el-checkbox-group v-model="wanEditForm.bindPorts" :disabled="wanEditInitial.bindPortsLocked">
+            <div class="wan-bind-group">
+              <span class="wan-bind-label">LAN</span>
+              <el-checkbox v-for="n in 8" :key="'LAN' + n" :label="'LAN' + n" />
+            </div>
+            <div class="wan-bind-group">
+              <span class="wan-bind-label">SSID</span>
+              <el-checkbox v-for="n in 8" :key="'SSID' + n" :label="'SSID' + n" />
+            </div>
+          </el-checkbox-group>
+          <div v-if="wanEditInitial.bindPortsLocked" class="wan-bind-hint">该连接存在无法识别的绑定，暂不支持在此修改端口</div>
+        </el-form-item>
+        <el-form-item label="IP 协议">
+          <el-select v-model="wanEditForm.ipProtocol" clearable placeholder="不修改" style="width:100%">
+            <el-option label="IPv4" value="IPv4" />
+            <el-option label="IPv6" value="IPv6" />
+            <el-option label="IPv4/IPv6" value="IPv4/IPv6" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="!wanEditForm.bridge" label="开启 NAT">
+          <el-switch v-model="wanEditForm.natEnabled" active-text="开启" inactive-text="关闭" />
+        </el-form-item>
+        <el-form-item label="MTU / MRU">
+          <el-input v-model="wanEditForm.mtu" placeholder="如 1500 或 1492，留空表示不修改" />
+        </el-form-item>
+        <el-form-item label="组播 VLAN">
+          <el-input v-model="wanEditForm.multicastVlan" placeholder="留空或 0 表示不启用组播 VLAN" />
+        </el-form-item>
+        <template v-if="wanEditForm.isPppoe">
+          <el-form-item label="拨号账号">
+            <el-input v-model="wanEditForm.username" placeholder="留空表示不修改" />
+          </el-form-item>
+          <el-form-item label="新拨号密码">
+            <el-input v-model="wanEditForm.password" type="password" show-password placeholder="留空表示不修改原密码" />
+          </el-form-item>
+        </template>
+        <template v-if="!wanEditForm.bridge && !wanEditForm.isPppoe && wanEditForm.isStatic">
+          <el-form-item label="静态 IP">
+            <el-input v-model="wanEditForm.externalIp" placeholder="留空表示不修改" />
+          </el-form-item>
+          <el-form-item label="子网掩码">
+            <el-input v-model="wanEditForm.subnetMask" placeholder="如 255.255.255.0" />
+          </el-form-item>
+          <el-form-item label="默认网关">
+            <el-input v-model="wanEditForm.defaultGateway" placeholder="留空表示不修改" />
+          </el-form-item>
+        </template>
+      </el-form>
+      <span slot="footer">
+        <el-button @click="wanEditVisible = false">取消</el-button>
+        <el-button type="primary" :loading="wanEditSubmitting" @click="submitWanEdit">下发修改</el-button>
+      </span>
+    </el-dialog>
+
+    <!-- SIP 语音：与「编辑 WLAN」同款——点开就是表单，点下发 = 直接下发到设备（不建工单） -->
     <el-dialog
       :title="'SIP 语音 - ' + sipEditForm.sn"
       :visible.sync="sipVisible"
@@ -683,97 +869,6 @@
     </el-dialog>
 
     <el-dialog
-      :title="'机型适配 - ' + (adaptRow ? (adaptRow.productClass || adaptRow.deviceType || '') : '')"
-      :visible.sync="adaptVisible"
-      width="600px"
-      top="6vh"
-    >
-      <div v-if="adaptRow" class="adapt-device-line">
-        <span class="k">样机：</span>
-        <span>{{ adaptRow.sn }}</span>
-        <span class="adapt-meta">
-          {{ adaptRow.manufacturer || '-' }} / {{ adaptRow.productClass || adaptRow.deviceType || '-' }}
-          / {{ adaptRow.softwareVersion || '-' }}
-        </span>
-      </div>
-      <el-form label-width="150px" size="small" class="adapt-form">
-        <el-form-item label="运营商">
-          <el-select v-model="adaptForm.isp" style="width:220px">
-            <el-option v-for="o in ispOptions" :key="o.v" :label="o.t" :value="o.v" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="网口数量">
-          <el-select v-model="adaptForm.lanPorts" style="width:220px">
-            <el-option v-for="o in portOptions" :key="o" :label="o" :value="o" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="网口速率">
-          <el-select v-model="adaptForm.lanSpeed" style="width:220px">
-            <el-option v-for="o in speedOptions" :key="o" :label="o" :value="o" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="SIP 数量">
-          <el-select v-model="adaptForm.sipCount" style="width:220px">
-            <el-option v-for="o in portOptions" :key="o" :label="o" :value="o" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="WIFI 规格">
-          <el-select v-model="adaptForm.wifiSpec" style="width:220px">
-            <el-option v-for="o in wifiOptions" :key="o" :label="o" :value="o" />
-          </el-select>
-        </el-form-item>
-        <el-form-item v-if="adaptResult" label="测试结果">
-          <div class="adapt-result" :class="adaptResult.supported ? 'is-ok' : 'is-bad'">
-            <div class="adapt-result-head">
-              <i :class="adaptResult.supported ? 'el-icon-success' : 'el-icon-error'" />
-              {{ adaptResult.supported ? '能力全部支持，可保存到库' : '存在不满足项' }}
-              <el-tag size="mini" type="info">采集：{{ adaptResult.collectStatus }}</el-tag>
-            </div>
-            <div class="adapt-result-row">
-              实测能力：网口 {{ adaptResult.detected.lanPortCount }} 个
-              <span v-if="adaptResult.detected.lanSpeedMbps">
-                / 最高 {{ adaptResult.detected.lanSpeedMbps }}Mbps
-              </span>
-              / SIP {{ adaptResult.detected.sipCount }} 路
-              / WIFI {{ adaptResult.detected.wifiBands.length ? adaptResult.detected.wifiBands.join('+') : '无' }}
-            </div>
-            <!-- 真下发到光猫的试探记录：写入的是参数当前值，不改变配置 -->
-            <el-table
-              v-if="adaptResult.probes && adaptResult.probes.length"
-              :data="adaptResult.probes"
-              size="mini"
-              border
-              class="adapt-probe-table"
-            >
-              <el-table-column label="能力" prop="capability" width="90" />
-              <el-table-column label="下发参数路径" prop="path" min-width="220" show-overflow-tooltip />
-              <el-table-column label="写入值" prop="value" width="90" show-overflow-tooltip />
-              <el-table-column label="光猫返回" min-width="200" show-overflow-tooltip>
-                <template slot-scope="{ row }">
-                  <el-tag size="mini" :type="row.failed ? 'danger' : 'success'">
-                    {{ row.failed ? '失败' : '通过' }}
-                  </el-tag>
-                  <span class="adapt-probe-status">{{ row.status }}</span>
-                </template>
-              </el-table-column>
-            </el-table>
-            <div v-for="(r, i) in adaptResult.reasons" :key="i" class="adapt-reason">{{ r }}</div>
-          </div>
-        </el-form-item>
-      </el-form>
-      <span slot="footer">
-        <el-button type="warning" plain :loading="adaptTesting" @click="runAdaptTest">测试</el-button>
-        <el-button
-          type="primary"
-          :loading="adaptSaving"
-          :disabled="!(adaptResult && adaptResult.supported)"
-          @click="submitAdaptSave"
-        >保存到库</el-button>
-        <el-button @click="adaptVisible = false">关闭</el-button>
-      </span>
-    </el-dialog>
-
-    <el-dialog
       :title="detailTitle"
       :visible.sync="detailVisible"
       width="620px"
@@ -827,15 +922,23 @@
 <script>
 import {
   fetchDevicePage, fetchOnlineDevices, dispatchRpc, fetchDeviceBusinessBatch,
-  fetchAdaptStatus, testAdaptation, saveAdaptation, updateDeviceRemark,
-  fetchAdminAccounts, fetchDeviceStat, fetchCapabilityOptions, setDeviceParams,
+  updateDeviceRemark,
+  fetchAdminAccounts, fetchDeviceStat, setDeviceParams,
   fetchDeviceActiveTasks, fetchRpcMethods, fetchQuickCommands,
   fetchSipLines, submitSipEdit, dispatchDevices, exportDevices as exportDevicesApi,
-  fetchPollConfig, fetchRpcProgressLabels
+  fetchPollConfig, fetchRpcProgressLabels,
+  setTelnetEnabled,
+  fetchTelnetCredentials,
+  updateDeviceWan,
+  deleteDeviceWan,
+  collectDeviceBusiness,
+  syncDeviceModelFromCloud
 } from '@/api/device'
 import { fetchRpcResult } from '@/api/rpc'
 import { fetchConfigTemplates } from '@/api/configTemplate'
-import { fetchBizTemplates, executeBizTemplate } from '@/api/bizTemplate'
+import { fetchBizTemplates, executeBizTemplateBatch, fetchBizExecution } from '@/api/bizTemplate'
+import { buildWanUpdatePayload, parseWanBindings } from '@/utils/wanEditPayload'
+import { watchBizExecutions } from '@/utils/bizBatchPoller'
 import DeviceBusinessPanel from '@/components/DeviceBusinessPanel'
 import DeviceIdentityCell from '@/components/DeviceIdentityCell.vue'
 import DeviceRuntimeCell from '@/components/DeviceRuntimeCell.vue'
@@ -849,9 +952,15 @@ export default {
   data() {
     return {
       loading: false,
+      // 正在从云端下载机型参数的设备 SN（同一时刻只发一个，避免连点刷爆云端限流）
+      modelSyncing: '',
       list: [],
       total: 0,
+      // 表格高度：mounted / 窗口 resize 时按右侧列剩余空间算（内容多了表格内部滚动）
+      tableHeight: null,
       bizMap: {},
+      // 点击 WAN/WIFI/SIP 触发的后台静默采集：sn -> true 进行中
+      bizRefreshing: {},
       bizTimer: null,
       listTimer: null,
       // 下发进度：sn -> { tasks: [{ label, phase, ... }], rpcPending: n }，只含还在跑的任务
@@ -863,22 +972,34 @@ export default {
       rpcLabels: {},
       // 轮询节奏：后端 /device/poll-config 下发，页面不再写死几秒
       pollConfig: { listSeconds: 15, taskSeconds: 5, bizSeconds: 300, rpcSeconds: 3, rpcMaxAttempts: 60 },
-      // 机型适配状态：sn -> { adapted, configPath, ... }
-      adaptMap: {},
-      adaptVisible: false,
-      adaptRow: null,
-      adaptTesting: false,
-      adaptSaving: false,
-      adaptResult: null,
-      adaptForm: { isp: 'standard', lanPorts: '1', lanSpeed: '自动', sipCount: '无', wifiSpec: '2.4G' },
-      // 候选值由后端给：后端逐项比对时按这些取值解析，页面下拉里多一个
-      // 后端不认的值会按「不申报」处理，等于白填
-      ispOptions: [],
-      portOptions: [],
-      speedOptions: [],
-      wifiOptions: [],
       wanVisible: false,
       wanDialogSn: '',
+      wanOperatingPath: '',
+      wanEditVisible: false,
+      wanEditSubmitting: false,
+      wanEditInitial: {},
+      wanEditForm: {
+        sn: '',
+        path: '',
+        title: '',
+        bridge: false,
+        isPppoe: false,
+        isStatic: false,
+        enabled: true,
+        serviceList: '',
+        vlanId: '',
+        vlanPriority: '',
+        bindPorts: [],
+        ipProtocol: '',
+        natEnabled: true,
+        mtu: '',
+        multicastVlan: '',
+        username: '',
+        password: '',
+        externalIp: '',
+        subnetMask: '',
+        defaultGateway: ''
+      },
       sipVisible: false,
       sipDialogSn: '',
       sipDialogPath: '',
@@ -926,6 +1047,10 @@ export default {
       selection: [],
       templates: [],
       bizTemplates: [],
+      bizBatchSubmitting: false,
+      bizBatchPolling: false,
+      bizBatchStop: null,
+      bizBatchDestroyed: false,
       selectedTemplate: '',
       customParamVisible: false,
       customParamRows: [{ name: '', value: '', type: 'xsd:string' }],
@@ -935,6 +1060,14 @@ export default {
       adminPwdVisible: false,
       adminPwdLoading: false,
       adminPwdRows: [],
+      adminPwdReqSeq: 0,
+      // Telnet 状态弹窗：每台设备一行，可逐台/批量开启或关闭
+      telnetVisible: false,
+      telnetLoading: false,
+      telnetRows: [],
+      telnetReqSeq: 0,
+      // Telnet 密码默认掩码显示，点「显示密码」才明文
+      telnetPwdShow: false,
       // 可下发方法清单，以后端 /device/rpc/methods 为准；空了就是后端没给，前端不兜底
       rpcMethods: [],
       // 快捷操作的「命令 → RPC」映射，以后端 /device/rpc/quick-commands 为准
@@ -960,9 +1093,6 @@ export default {
     canDeviceManage() {
       return this.$has('device:update')
     },
-    canModelManage() {
-      return this.$has('model:update')
-    },
     canWorklistManage() {
       return this.$has('worklist:update')
     },
@@ -980,8 +1110,7 @@ export default {
       if (!row) return '设备详情'
       return (row.oui ? row.oui + '-' : '') + row.sn + ' 详情'
     },
-    // 排序与光模块筛选都在后端做（/device/page 的 sortKey / sortOrder / optic），
-    // 页面拿到什么就显示什么——原来这里只排当前页 20 条，翻页就重新洗牌
+    // 排序与光模块筛选都在后端做（/device/page 的 sortKey / sortOrder / optic）
     displayList() {
       return this.list
     },
@@ -993,6 +1122,20 @@ export default {
       if (this.adminPwdLoading) return '正在向设备实时读取账号与口令（离线设备会先发连接请求唤醒），单台最长等约 70 秒…'
       if (!this.adminPwdHasNoAccount) return '账号与口令是从设备上实时读到的明文，可直接用于登录光猫后台。'
       return '没读到账号与口令：原因见上方“说明”列，展开行可看每台设备读到的参数路径。'
+    },
+    telnetHasNoResult() {
+      return !this.telnetLoading && !this.telnetRows.some(r => r.enabled === true || r.enabled === false)
+    },
+    telnetTip() {
+      if (this.telnetLoading) return '正在向设备读取 Telnet 状态与账号密码（未开启的会自动下发开启指令），单台最长等约 120 秒…'
+      if (!this.telnetHasNoResult) return '账号密码为实时读取结果；未开启的设备已自动开启。点击「全部开启/关闭」可批量切换。'
+      return '没读到 Telnet 状态：原因见上方“说明”列，常见情况是设备不支持该参数或当前离线。'
+    },
+    telnetCanEnable() {
+      return !this.telnetLoading && this.telnetRows.some(r => r.enabled !== true)
+    },
+    telnetCanDisable() {
+      return !this.telnetLoading && this.telnetRows.some(r => r.enabled !== false)
     }
   },
   watch: {
@@ -1007,11 +1150,18 @@ export default {
     this.loadOnline()
     this.loadStat()
     this.loadTemplates()
-    this.loadCapabilityOptions()
     this.loadRpcMeta()
     this.loadPollConfig()
   },
+  mounted() {
+    // 表格高度按视口自适应：剩余高度全给表格，内容多了表格内部滚动
+    this.calcTableHeight()
+    window.addEventListener('resize', this.calcTableHeight)
+  },
   beforeDestroy() {
+    this.bizBatchDestroyed = true
+    if (this.bizBatchStop) this.bizBatchStop()
+    window.removeEventListener('resize', this.calcTableHeight)
     if (this.bizTimer) {
       clearInterval(this.bizTimer)
       this.bizTimer = null
@@ -1031,10 +1181,10 @@ export default {
      * 弹窗里的表单、勾好的设备行，都会被一次后台刷新冲掉。
      */
     hasBlockingDialog() {
-      return !!(this.adaptVisible || this.wanVisible || this.wifiEditVisible ||
+      return !!(this.wanVisible || this.wanEditVisible || this.wifiEditVisible ||
         this.detailVisible || this.onlineVisible || this.businessVisible ||
         this.customParamVisible || this.debugVisible || this.adminPwdVisible ||
-        this.remarkVisible || this.selection.length)
+        this.telnetVisible || this.remarkVisible || this.selection.length)
     },
     /**
      * 拉设备分页数据。
@@ -1057,7 +1207,6 @@ export default {
         this.list = data.items || []
         this.total = data.total || 0
         this.loadBiz()
-        this.loadAdaptStatus()
         this.loadTasks()
       } catch (e) {
         if (!silent) {
@@ -1200,58 +1349,6 @@ export default {
       }
       return lines
     },
-    // 整页设备的机型适配状态一次拉回：以 SQLite 模板库里的适配结果为准，
-    // 型号能力树 XML 只是归档产物，有没有不影响「已适配」的判定
-    async loadAdaptStatus() {
-      const sns = this.list.map(d => d.sn)
-      if (!sns.length) {
-        this.adaptMap = {}
-        return
-      }
-      try {
-        const res = await fetchAdaptStatus(sns)
-        this.adaptMap = res.data || {}
-      } catch (e) {
-        this.adaptMap = {}
-      }
-    },
-    adaptOf(sn) {
-      return this.adaptMap[sn] || {}
-    },
-    openAdapt(row) {
-      this.adaptRow = row
-      this.adaptResult = null
-      this.adaptForm.isp = row.isp || 'standard'
-      this.adaptVisible = true
-    },
-    async runAdaptTest() {
-      this.adaptTesting = true
-      this.adaptResult = null
-      try {
-        const res = await testAdaptation(this.adaptRow.sn, this.adaptForm)
-        this.adaptResult = res.data || {}
-        if (!this.adaptResult.detected) this.adaptResult.detected = { wifiBands: [] }
-        if (!this.adaptResult.probes) this.adaptResult.probes = []
-      } catch (e) {
-        this.$message.error('测试失败：' + (e.message || '请确认设备在线'))
-      } finally {
-        this.adaptTesting = false
-      }
-    },
-    async submitAdaptSave() {
-      if (!this.adaptRow) return
-      this.adaptSaving = true
-      try {
-        await saveAdaptation(this.adaptRow.sn, this.adaptForm)
-        this.$message.success('机型适配已入库，同型号设备下次上线直接调库')
-        this.adaptVisible = false
-        this.loadAdaptStatus()
-      } catch (e) {
-        this.$message.error(e.message || '保存失败')
-      } finally {
-        this.adaptSaving = false
-      }
-    },
     wanList(sn) {
       return this.bizOf(sn).wan || []
     },
@@ -1276,12 +1373,55 @@ export default {
     lanPortTip(item) {
       const state = item.connected ? '已连接' : '未连接'
       const mac = item.mac ? ' MAC: ' + item.mac : ''
-      return 'LAN' + (item.instance || '') + ' ' + state + mac
+      return (item.name || 'LAN' + (item.instance || '')) + ' ' + state + mac
+    },
+    hasBizClientData(sn) {
+      const biz = this.bizOf(sn)
+      return Boolean((biz.clientStats && typeof biz.clientStats === 'object') ||
+        (biz.lan && biz.lan.length) || (biz.wifi && biz.wifi.length))
+    },
+    clientStatsOf(sn) {
+      const biz = this.bizOf(sn)
+      const s = biz.clientStats
+      if (s && typeof s === 'object') {
+        return {
+          wifiCount: Number(s.wifiCount) || 0,
+          lanHostCount: Number(s.lanHostCount) || 0,
+          lanPortCount: Number(s.lanPortCount) || 0,
+          lanTotalPorts: Number(s.lanTotalPorts) || (biz.lan ? biz.lan.length : 0),
+          lanCount: Number(s.lanCount) || 0,
+          hostTableAvailable: Boolean(s.hostTableAvailable)
+        }
+      }
+      const wifiCount = this.wifiList(sn).reduce((acc, w) => {
+        const raw = w.clientCount !== undefined && w.clientCount !== null
+          ? w.clientCount : (w.params && w.params.TotalAssociations)
+        const n = Number(raw)
+        return acc + (Number.isFinite(n) && n > 0 ? n : 0)
+      }, 0)
+      const lan = this.lanList(sn)
+      const lanPortCount = lan.filter(l => l.connected).length
+      return {
+        wifiCount,
+        lanHostCount: 0,
+        lanPortCount,
+        lanTotalPorts: lan.length,
+        lanCount: lanPortCount,
+        hostTableAvailable: false
+      }
+    },
+    clientStatsTip(sn) {
+      const c = this.clientStatsOf(sn)
+      const lanPart = c.lanHostCount > 0
+        ? `LAN 在线终端 ${c.lanHostCount} 台（插线网口 ${c.lanPortCount}/${c.lanTotalPorts}）`
+        : `LAN 物理插线 ${c.lanPortCount}/${c.lanTotalPorts} 口`
+      return `WiFi 连接 ${c.wifiCount} 台 | ${lanPart}，点击查看详情`
     },
 
     openWifiEdit(row, item) {
       // 加密/密码真正可写的参数名与当前值由后端判定下发（不同固件参数名不同），
       // 前端不再自己猜协议参数
+      this.refreshBizQuietly(row.sn)
       this.wifiEditForm = {
         sn: row.sn,
         // 频段、实例号、开关都取后端判好的，前端不再自己解析路径与猜状态
@@ -1375,6 +1515,121 @@ export default {
     openWanParams(sn) {
       this.wanDialogSn = sn
       this.wanVisible = true
+      this.refreshBizQuietly(sn)
+    },
+    isTr069Wan(item) {
+      if (!item) return false
+      const svc = String(item.service || '').toUpperCase()
+      const title = String(item.title || '').toUpperCase()
+      return svc.includes('TR069') || title.includes('TR069')
+    },
+    openWanEdit(sn, item) {
+      const params = (item && item.params) || {}
+      const { bindPorts, bindPortsLocked } = parseWanBindings(item && item.bindPorts)
+      const path = String((item && item.path) || '')
+      const isPppoe = path.includes('WANPPPConnection.') || String((item && item.connMode) || '').toUpperCase() === 'PPP'
+      const addrType = String((item && item.addrType) || '').toUpperCase()
+      const rawProto = String((item && item.ipProtocol) || '')
+      const ipProtocol = rawProto === 'IPv4+IPv6' ? 'IPv4/IPv6' : rawProto
+      const rawMv = params.X_CMCC_MulticastVlan || params.X_CT_COM_MulticastVlan || params['X_CT-COM_MulticastVlan'] ||
+        params['X_CU-COM_MulticastVlan'] || params.X_HW_MultiCastVLAN || params.MulticastVlan || ''
+      const mvStr = String(rawMv || '').trim()
+      const multicastVlan = (!mvStr || mvStr === '-1' || mvStr === '4294967295') ? '' : mvStr
+      const enRaw = params.Enable
+      const enabled = enRaw === undefined ? true : (String(enRaw) === '1' || String(enRaw).toLowerCase() === 'true')
+      this.wanEditForm = {
+        sn,
+        path,
+        title: (item && item.title) || path,
+        bridge: !!(item && item.bridge),
+        isPppoe,
+        isStatic: addrType === 'STATIC',
+        enabled,
+        serviceList: (item && item.service) || '',
+        vlanId: (item && item.vlanId && item.vlanId !== '-1') ? String(item.vlanId) : '',
+        vlanPriority: '',
+        bindPorts,
+        ipProtocol,
+        natEnabled: item && item.natEnabled !== undefined ? !!item.natEnabled : !item.bridge,
+        mtu: item && item.mtu ? String(item.mtu) : '',
+        multicastVlan,
+        username: params.Username || params.UserName || '',
+        password: '',
+        externalIp: addrType === 'STATIC' ? (params.ExternalIPAddress || '') : '',
+        subnetMask: addrType === 'STATIC' ? (params.SubnetMask || '') : '',
+        defaultGateway: addrType === 'STATIC' ? (params.DefaultGateway || '') : ''
+      }
+      this.wanEditInitial = { ...this.wanEditForm, bindPorts: [...bindPorts], bindPortsLocked }
+      this.wanEditVisible = true
+    },
+    async submitWanEdit() {
+      const f = this.wanEditForm
+      if (!f.sn || !f.path) return
+      const payload = buildWanUpdatePayload(this.wanEditInitial, f)
+      if (Object.keys(payload).length === 1) {
+        this.$message.info('未修改任何内容')
+        return
+      }
+      this.wanEditSubmitting = true
+      try {
+        const res = await updateDeviceWan(f.sn, payload)
+        const d = (res && res.data) || {}
+        if (d.success === false) {
+          this.$message.error('修改失败：' + (d.error || '设备拒绝参数下发'))
+          return
+        }
+        this.$message.success('WAN 连接修改成功')
+        this.wanEditVisible = false
+        this.loadBiz()
+      } catch (e) {
+        this.$message.error('修改失败：' + ((e && e.message) || ''))
+      } finally {
+        this.wanEditSubmitting = false
+      }
+    },
+    confirmDeleteWan(sn, item) {
+      if (!sn || !item || !item.path) return
+      if (this.isTr069Wan(item)) {
+        this.$message.warning('TR069 管理通道不可删除')
+        return
+      }
+      this.$confirm('确认删除 WAN 连接「' + (item.title || item.path) + '」？删除后不影响其他 WAN 连接。', '删除 WAN 连接', {
+        type: 'warning'
+      }).then(async() => {
+        this.wanOperatingPath = item.path
+        try {
+          const res = await deleteDeviceWan(sn, item.path)
+          const d = (res && res.data) || {}
+          if (d.success === false) {
+            this.$message.error('删除失败：' + (d.error || '设备拒绝删除'))
+            return
+          }
+          this.$message.success('已删除 WAN 连接「' + (item.title || item.path) + '」')
+          this.loadBiz()
+        } catch (e) {
+          this.$message.error('删除失败：' + ((e && e.message) || ''))
+        } finally {
+          this.wanOperatingPath = ''
+        }
+      }).catch(() => {})
+    },
+
+    /**
+     * 点击 WAN/WIFI/SIP 时后台静默发起一轮实时采集：
+     * 弹窗先用当前快照打开（不阻塞），采集完成后列表自动换成最新值；
+     * 有差异落库更新，没差异后端跳过。同一台设备进行中不重复发起。
+     */
+    async refreshBizQuietly(sn) {
+      if (!sn || this.bizRefreshing[sn]) return
+      this.$set(this.bizRefreshing, sn, true)
+      try {
+        await collectDeviceBusiness(sn)
+      } catch (e) {
+        // 静默：设备不在线/超时不打扰弹窗
+      } finally {
+        this.$set(this.bizRefreshing, sn, false)
+        this.loadBiz()
+      }
     },
 
     // SIP 语音参数：同样只看本地快照。这里刻意不调 collectDeviceBusiness——
@@ -1411,6 +1666,7 @@ export default {
       this.sipDialogPath = (item && item.path) || ''
       this.sipShowPwd = false
       this.sipLines = []
+      this.refreshBizQuietly(sn)
       this.sipEditForm = {
         sn,
         path: (item && item.path) || '',
@@ -1485,10 +1741,9 @@ export default {
     detailRows(row) {
       if (!row) return []
       const biz = this.bizOf(row.sn)
-      const adapt = this.adaptOf(row.sn) || {}
       const mac = biz.mac
-      // 运营商中文名与能力串都由后端给（适配状态接口），页面不再维护码表
-      const ispText = adapt.ispText || row.isp || ''
+      // 运营商中文名与能力串都由后端给，页面不再维护码表
+      const ispText = row.ispText || row.isp || ''
       const rows = [
         { label: 'OUI', value: row.oui },
         { label: '设备 SN', value: row.sn },
@@ -1496,7 +1751,7 @@ export default {
         { label: '运营商', value: (ispText + (row.ispVersion ? ' ' + row.ispVersion : '')).trim() },
         {
           label: '设备能力',
-          value: adapt.adapted ? (adapt.capabilityText || '') : (biz.capabilityText || '')
+          value: biz.capabilityText || ''
         },
         { label: '硬件版本', value: row.hardwareVersion },
         { label: '固件版本', value: row.softwareVersion },
@@ -1511,7 +1766,7 @@ export default {
       ]
       return rows.filter(r => r.value && r.value !== '-' && r.value !== '从未采集')
     },
-    // 能力串（未适配看业务快照、已适配看适配申报）都由后端拼好，页面只显示
+    // 能力串由后端拼好，页面只显示
     // 业务类型由后端判定（键名含 ServiceList，不区分厂商前缀）
     serviceMode(item) {
       return item.service || '-'
@@ -1569,12 +1824,33 @@ export default {
       this.loadOnline()
     },
     handleSearch() {
+      this.clearTableSelection()
       this.query.page = 1
       this.load()
     },
     resetQuery() {
+      this.clearTableSelection()
       this.query = { page: 1, size: 20, sn: '', isp: '', deviceType: '', roomNo: '' }
       this.load()
+    },
+    /**
+     * 表格高度 = 主列可用高度 - 筛选卡 - 分页 - 批量条 - 间距。
+     */
+    calcTableHeight() {
+      this.$nextTick(() => {
+        const col = this.$refs.mainCol
+        if (!col) {
+          return
+        }
+        // ref 可能落在组件实例上（el-card / el-pagination），统一取根 DOM
+        const h = ref => {
+          const el = ref && ref.$el ? ref.$el : ref
+          return el && el.offsetHeight ? el.offsetHeight : 0
+        }
+        // 筛选卡 margin-bottom 16 + 分页 margin-top 16 + 批量条 margin-top 10 + 表格横向滚动条余量
+        const used = h(this.$refs.filterCard) + h(this.$refs.pager) + h(this.$refs.batchBar) + 58
+        this.tableHeight = Math.max(col.clientHeight - used, 200)
+      })
     },
     // 完整详情：跳原来的设备详情页（能力树采集、RPC、参数树在那里）
     goDetail(sn) {
@@ -1653,6 +1929,29 @@ export default {
           this.loadOnline()
         }
       }, Math.max(1, config.listSeconds) * 1000)
+    },
+    /** 从云端已审核机型库下载该设备型号的参数树，成功后刷新列表适配状态 */
+    async syncModelFromCloud(row) {
+      if (!row || !row.sn || this.modelSyncing) {
+        return
+      }
+      this.modelSyncing = row.sn
+      try {
+        const res = await syncDeviceModelFromCloud(row.sn)
+        const data = res.data || {}
+        if (data.found) {
+          this.$message.success(data.message || '已从云端下载机型参数')
+          this.load(true)
+        } else if (data.status === 'NOT_FOUND') {
+          this.$message.warning(data.message || '云端机型库暂未收录该型号，请联系官方适配')
+        } else {
+          this.$message.warning(data.message || '从云端下载机型参数失败，请稍后重试')
+        }
+      } catch (e) {
+        /* 请求层已提示错误 */
+      } finally {
+        this.modelSyncing = ''
+      }
     },
     handleDeviceCommand(cmd, row) {
       if (cmd === 'business') {
@@ -1772,6 +2071,12 @@ export default {
     handleSelectionChange(rows) {
       this.selection = rows
     },
+    clearTableSelection() {
+      this.selection = []
+      if (this.$refs.deviceTable) {
+        this.$refs.deviceTable.clearSelection()
+      }
+    },
     selectedSns() {
       return this.selection.map(r => r.sn)
     },
@@ -1798,6 +2103,7 @@ export default {
       })
     },
     batchDispatchTemplate() {
+      if (this.bizBatchSubmitting || this.bizBatchPolling) return
       const sns = this.requireSelection()
       if (!sns) return
       if (!this.selectedTemplate) {
@@ -1808,7 +2114,7 @@ export default {
       const picked = String(this.selectedTemplate)
       const id = Number(picked.slice(4))
       if (picked.startsWith('biz-')) {
-        this.batchCreateBizWorklist(sns, id)
+        this.batchExecuteBizTemplate(sns, id)
         return
       }
       const tpl = this.templates.find(t => t.id === id) || {}
@@ -1817,12 +2123,19 @@ export default {
     },
 
     /**
-     * 业务模板整包下发：交给后端按成员编排顺序串行执行，逐台各起一条执行记录。
+     * 业务模板整包下发：走独立下发器，不建工单、不写工单记录。
+     * 后端按成员编排顺序串行执行，逐台各起一条执行记录。
      *
      * <p>成员依赖是有先后顺序的（先建连接再挂业务），所以不在这里一次性全排进队列，
      * 而是让执行器等前一个成员结束再发下一个；失败即停由模板的「出错继续」决定。</p>
      */
-    batchCreateBizWorklist(sns, templateId) {
+    async batchExecuteBizTemplate(sns, templateId) {
+      if (this.bizBatchSubmitting || this.bizBatchPolling) return
+      sns = [...new Set(sns.map(sn => sn.trim()).filter(Boolean))]
+      if (sns.length > 200) {
+        this.$message.warning('单次最多支持 200 台设备，请分批下发')
+        return
+      }
       const biz = this.bizTemplates.find(b => b.template && b.template.id === templateId)
       if (!biz) {
         this.$message.warning('业务模板不存在，请刷新后重试')
@@ -1833,23 +2146,49 @@ export default {
         this.$message.warning('业务模板「' + biz.template.name + '」没有可下发的成员')
         return
       }
-      this.$confirm(
-        `将对已勾选的 ${sns.length} 台设备整包下发业务模板「${biz.template.name}」，` +
-        `${items.length} 个成员按编排顺序串行执行，确认提交？`,
-        '批量下发',
-        { type: 'warning' }
-      ).then(() => {
+      this.bizBatchSubmitting = true
+      try {
+        await this.$confirm(
+          `将对已勾选的 ${sns.length} 台设备整包下发业务模板「${biz.template.name}」，` +
+          `${items.length} 个成员按编排顺序串行执行，确认提交？`,
+          '批量下发',
+          { type: 'warning' }
+        )
+        if (this.bizBatchDestroyed) return
         const username = this.$store.getters.name || 'admin'
-        const tasks = sns.map(sn => {
-          return executeBizTemplate({
-            templateId,
-            sn,
-            params: {},
-            username
-          }).then(() => null).catch(err => ({ sn, err: (err && err.message) || '提交失败' }))
+        const res = await executeBizTemplateBatch({
+          templateId,
+          sns,
+          params: {},
+          username
         })
-        Promise.all(tasks).then(results => this.reportBatchResult(results, sns.length))
-      }).catch(() => {})
+        if (this.bizBatchDestroyed) return
+        const rows = ((res && res.data && res.data.rows) || [])
+        this.bizBatchPolling = true
+        this.bizBatchStop = watchBizExecutions(sns.map(sn => rows.find(row => row.sn === sn) || { sn }), {
+          fetchExecution: fetchBizExecution,
+          onComplete: outcomes => {
+            this.bizBatchPolling = false
+            this.bizBatchStop = null
+            const success = outcomes.filter(row => row.status === 'success').length
+            const failed = outcomes.filter(row => row.status === 'fail').length
+            const timedOut = outcomes.filter(row => row.status === 'timeout').length
+            const h = this.$createElement
+            this.$notify({
+              type: failed || timedOut ? 'warning' : 'success',
+              title: `成功 ${success} / 失败 ${failed} / 超时 ${timedOut}`,
+              message: h('div', outcomes.filter(row => row.status !== 'success')
+                .map(row => h('div', `${row.sn}：${row.err}`))),
+              duration: failed || timedOut ? 0 : 4500
+            })
+            this.loadBiz()
+          }
+        })
+      } catch (e) {
+        // 取消不提交，请求失败由拦截器提示。
+      } finally {
+        if (!this.bizBatchDestroyed) this.bizBatchSubmitting = false
+      }
     },
 
     /**
@@ -1882,19 +2221,6 @@ export default {
       }).catch(() => {})
     },
 
-    /** 机型适配申报的候选值，由后端维护，页面只负责选。 */
-    loadCapabilityOptions() {
-      fetchCapabilityOptions()
-        .then(res => {
-          const data = (res && res.data) || {}
-          this.ispOptions = data.isp || []
-          this.portOptions = data.ports || []
-          this.speedOptions = data.speeds || []
-          this.wifiOptions = data.wifiSpecs || []
-        })
-        .catch(() => {})
-    },
-
     /** 批量提交的汇总提示：全成功给个轻提示，有失败则列出每台的原因。 */
     reportBatchResult(results, total) {
       const failed = results.filter(r => r)
@@ -1905,8 +2231,7 @@ export default {
       }
       this.$notify.warning({
         title: `${failed.length}/${total} 条提交失败`,
-        message: failed.map(f => `${f.sn}：${f.err}`).join('<br>'),
-        dangerouslyUseHTMLString: true,
+        message: this.$createElement('div', failed.map(f => this.$createElement('div', `${f.sn}：${f.err}`))),
         duration: 0
       })
     },
@@ -1926,7 +2251,7 @@ export default {
           .catch(() => {})
         return
       }
-      // 开通 / 检修：按勾选设备逐台建单，业务类型留空由下发侧推导
+      // 开通 / 检修：按勾选设备逐台直接下发（独立下发器），不建工单
       if (cmd === 'worklist-batch') {
         const sns = this.requireSelection()
         if (!sns) return
@@ -1942,6 +2267,33 @@ export default {
       // 查询超管密码：对勾选设备逐台实时读，结果在弹窗里明文展示
       if (cmd === 'query-admin-pwd') {
         this.openAdminPwd()
+        return
+      }
+      // 开启/查询 Telnet：打开弹窗并实时读取当前状态
+      if (cmd === 'query-telnet') {
+        this.openTelnet()
+        return
+      }
+      // 关闭 Telnet：直接对勾选设备下发关闭指令
+      if (cmd === 'close-telnet') {
+        const sns = this.requireSelection()
+        if (!sns) return
+        this.$confirm('确认关闭已勾选 ' + sns.length + ' 台设备的 Telnet？', '关闭 Telnet', { type: 'warning' })
+          .then(() => {
+            let done = 0
+            let fail = 0
+            sns.forEach(sn => {
+              setTelnetEnabled(sn, false)
+                .then(() => { done++ })
+                .catch(() => { fail++ })
+                .finally(() => {
+                  if (done + fail === sns.length) {
+                    this.$message.success('已提交关闭 Telnet 指令：成功 ' + done + ' 台' + (fail ? '，失败 ' + fail + ' 台' : ''))
+                  }
+                })
+            })
+          })
+          .catch(() => {})
         return
       }
       this.todoPending('批量操作：' + cmd)
@@ -2047,30 +2399,40 @@ export default {
      * 每台设备独立一行、独立请求：单台超时/离线不影响其它台，
      * 行内 loading 结束就出结果，不用等全部完成。
      */
-    openAdminPwd() {
-      const sns = this.requireSelection()
+    openAdminPwd(explicitSns) {
+      const sns = Array.isArray(explicitSns) && explicitSns.length ? explicitSns : this.requireSelection()
       if (!sns) return
+      const seq = ++this.adminPwdReqSeq
       this.adminPwdVisible = true
       this.adminPwdLoading = true
       this.adminPwdRows = sns.map(sn => ({
-        sn, loading: true, status: '', message: '', accounts: []
+        sn, loading: true, status: '', statusText: '', statusLevel: '', message: '', accounts: []
       }))
       const settle = () => {
+        if (seq !== this.adminPwdReqSeq) return
         this.adminPwdLoading = this.adminPwdRows.some(r => r.loading)
       }
       sns.forEach((sn, idx) => {
         fetchAdminAccounts(sn)
           .then((res) => {
+            if (seq !== this.adminPwdReqSeq) return
             const d = (res && res.data) || {}
             const row = this.adminPwdRows[idx]
+            if (!row) return
             row.status = d.status || ''
+            row.statusText = d.statusText || ''
+            row.statusLevel = d.statusLevel || ''
             row.message = d.message || ''
             row.accounts = d.accounts || []
             row.loading = false
           })
           .catch((err) => {
+            if (seq !== this.adminPwdReqSeq) return
             const row = this.adminPwdRows[idx]
+            if (!row) return
             row.status = 'fail'
+            row.statusText = '失败'
+            row.statusLevel = 'danger'
             row.message = (err && err.message) || '查询失败'
             row.loading = false
           })
@@ -2078,7 +2440,14 @@ export default {
       })
     },
     reloadAdminPwd() {
-      this.openAdminPwd()
+      const sns = this.adminPwdRows.length ? this.adminPwdRows.map(r => r.sn) : null
+      this.openAdminPwd(sns)
+    },
+    onAdminPwdDialogClose() {
+      // 关闭弹窗时作废未返回旧请求并清空表格勾选，防止换勾新设备时带着滚出视野的上一次设备
+      this.adminPwdReqSeq++
+      this.adminPwdLoading = false
+      this.clearTableSelection()
     },
     adminFirstAccount(row) {
       return (row.accounts && row.accounts.length) ? row.accounts[0] : {}
@@ -2102,6 +2471,140 @@ export default {
       if (row.loading) return 'info'
       return row.statusLevel || 'info'
     },
+    // ===== Telnet 查询与开关 =====
+    // 走 credentials 接口：未开启的设备后端会自动下发开启并读取默认账号密码
+    openTelnet(explicitSns) {
+      const sns = Array.isArray(explicitSns) && explicitSns.length ? explicitSns : this.requireSelection()
+      if (!sns) return
+      const seq = ++this.telnetReqSeq
+      this.telnetVisible = true
+      this.telnetLoading = true
+      this.telnetPwdShow = false
+      this.telnetRows = sns.map(sn => ({
+        sn, loading: true, status: '', statusText: '', statusLevel: '',
+        enabled: null, path: '', message: '', username: '', password: '', port: ''
+      }))
+      const settle = () => {
+        if (seq !== this.telnetReqSeq) return
+        this.telnetLoading = this.telnetRows.some(r => r.loading)
+      }
+      sns.forEach((sn, idx) => {
+        fetchTelnetCredentials(sn)
+          .then((res) => {
+            if (seq !== this.telnetReqSeq) return
+            const d = (res && res.data) || {}
+            const row = this.telnetRows[idx]
+            if (!row) return
+            row.status = d.status || ''
+            row.statusText = d.statusText || ''
+            row.statusLevel = d.statusLevel || ''
+            row.enabled = d.enabled
+            row.path = d.path || ''
+            row.message = d.message || ''
+            row.username = d.username || ''
+            row.password = d.password || ''
+            row.port = d.port || ''
+            // 未开启但已自动下发开启成功的，说明里带上提示
+            if (d.enablePath && d.enabled === true) {
+              row.message = row.message || 'Telnet 原未开启，已自动开启并读取账号密码'
+            }
+            row.loading = false
+          })
+          .catch((err) => {
+            if (seq !== this.telnetReqSeq) return
+            const row = this.telnetRows[idx]
+            if (!row) return
+            row.status = 'fail'
+            row.statusText = '失败'
+            row.statusLevel = 'danger'
+            row.enabled = null
+            row.message = (err && err.message) || '查询失败'
+            row.loading = false
+          })
+          .finally(settle)
+      })
+    },
+    reloadTelnet() {
+      const sns = this.telnetRows.length ? this.telnetRows.map(r => r.sn) : null
+      this.openTelnet(sns)
+    },
+    onTelnetDialogClose() {
+      // 关闭弹窗时作废未返回旧请求并清空表格勾选，防止换勾新设备时带着滚出视野的上一次设备
+      this.telnetReqSeq++
+      this.telnetLoading = false
+      this.clearTableSelection()
+    },
+    telnetStatusText(row) {
+      if (row.loading) return '查询中'
+      return row.statusText || row.status || '未知'
+    },
+    telnetTagType(row) {
+      if (row.loading) return 'info'
+      return row.statusLevel || 'info'
+    },
+    telnetHint(row) {
+      if (row.loading) return '正在向设备读取 Telnet 使能状态…'
+      if (row.message) return row.message
+      return '-'
+    },
+    batchTelnetSwitch(enabled, sns) {
+      const targetSns = sns || (this.telnetVisible && this.telnetRows.length
+        ? this.telnetRows.map(r => r.sn)
+        : this.requireSelection())
+      if (!targetSns) return
+      const seq = ++this.telnetReqSeq
+      const actionText = enabled ? '开启' : '关闭'
+      // 弹窗内点击时更新对应行的临时状态
+      targetSns.forEach(sn => {
+        const row = this.telnetRows.find(r => r.sn === sn)
+        if (row) {
+          row.loading = true
+          row.status = ''
+          row.statusText = ''
+          row.statusLevel = ''
+          row.message = ''
+        }
+      })
+      this.telnetLoading = true
+      const settle = () => {
+        if (seq !== this.telnetReqSeq) return
+        this.telnetLoading = this.telnetRows.some(r => r.loading)
+      }
+      targetSns.forEach((sn) => {
+        setTelnetEnabled(sn, enabled)
+          .then((res) => {
+            if (seq !== this.telnetReqSeq) return
+            const d = (res && res.data) || {}
+            const row = this.telnetRows.find(r => r.sn === sn)
+            if (row) {
+              row.status = d.status || ''
+              row.statusText = d.statusText || ''
+              row.statusLevel = d.statusLevel || ''
+              row.message = d.message || ''
+              if (d.status === 'success') {
+                row.enabled = enabled
+              }
+              // 下发成功带上任务ID提示
+              if (d.taskId) {
+                row.message = (row.message || '已下发') + ' (任务' + d.taskId + ')'
+              }
+              row.loading = false
+            }
+          })
+          .catch((err) => {
+            if (seq !== this.telnetReqSeq) return
+            const row = this.telnetRows.find(r => r.sn === sn)
+            if (row) {
+              row.status = 'fail'
+              row.statusText = '失败'
+              row.statusLevel = 'danger'
+              row.message = (err && err.message) || actionText + '失败'
+              row.loading = false
+            }
+          })
+          .finally(settle)
+      })
+    },
     todoPending(text) {
       this.$message.info(text + '：功能开发中，后端接口接入后启用')
     }
@@ -2110,6 +2613,19 @@ export default {
 </script>
 
 <style scoped>
+/* 左树右列表：整页定高（navbar 50px + app-container 上下内边距 40px），
+   左侧树卡片撑满并内部滚动，右侧列表区域自己滚动，窗口缩放自动跟随 */
+.device-layout {
+  display: flex;
+  align-items: stretch;
+  height: calc(100vh - 90px);
+}
+.device-main-col {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
 .filter-card {
   margin-bottom: 16px;
 }
@@ -2149,6 +2665,15 @@ export default {
   color: #909399;
   font-size: 12px;
   margin-right: 2px;
+}
+.batch-selection-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: auto;
+}
+.batch-clear-btn {
+  padding: 0 4px;
 }
 .batch-bar .el-button + .el-button {
   margin-left: 0;
@@ -2205,6 +2730,13 @@ export default {
 .cell-task .el-tag {
   margin-left: auto;
 }
+/* 机型参数状态 + 云端下载入口 */
+.cell-model {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 /* 铭牌 MAC：设备标签上印的，单独一行压在最下面 */
 .cell-mac {
   margin-top: 4px;
@@ -2256,72 +2788,6 @@ export default {
 }
 .wan-count {
   margin-right: 4px;
-}
-/* 机型适配标识与弹窗 */
-.adapt-line {
-  margin-top: 4px;
-}
-.adapt-tag {
-  cursor: pointer;
-}
-.adapt-btn {
-  color: #ff0000;
-  font-size: 16px;
-  font-weight: bold;
-  padding: 0;
-}
-.adapt-ok {
-  color: #67c23a;
-  font-size: 13px;
-  font-weight: bold;
-}
-.adapt-device-line {
-  margin-bottom: 12px;
-  font-size: 13px;
-}
-.adapt-device-line .k {
-  color: #909399;
-}
-.adapt-meta {
-  margin-left: 8px;
-  color: #909399;
-}
-.adapt-result {
-  border: 1px solid #ebeef5;
-  border-radius: 4px;
-  padding: 8px 10px;
-  font-size: 12px;
-  line-height: 20px;
-}
-.adapt-result.is-ok {
-  border-color: #67c23a;
-  background: #f0f9eb;
-}
-.adapt-result.is-bad {
-  border-color: #f56c6c;
-  background: #fef0f0;
-}
-.adapt-result-head i {
-  margin-right: 4px;
-}
-.is-ok .adapt-result-head i {
-  color: #67c23a;
-}
-.is-bad .adapt-result-head i {
-  color: #f56c6c;
-}
-.adapt-result-row {
-  color: #606266;
-}
-.adapt-reason {
-  color: #f56c6c;
-}
-.adapt-probe-table {
-  margin-top: 6px;
-}
-.adapt-probe-status {
-  margin-left: 6px;
-  color: #606266;
 }
 .biz-row {
   display: flex;
@@ -2434,6 +2900,37 @@ export default {
   align-items: center;
   gap: 8px;
 }
+.wan-head-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.wan-del-btn {
+  color: #f56c6c;
+}
+.wan-del-btn:hover {
+  color: #f78989;
+}
+.wan-bind-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  line-height: 26px;
+}
+.wan-bind-label {
+  display: inline-block;
+  width: 38px;
+  font-size: 12px;
+  color: #909399;
+}
+.wan-bind-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #909399;
+  line-height: 1.4;
+}
 .wan-param-name {
   font-weight: 600;
   color: #2f7d32;
@@ -2523,6 +3020,17 @@ export default {
   color: #f56c6c;
 }
 /* ---- WAN 单元格内的 LAN 网口小图标：4 个口要并排一行，不换行 ---- */
+.client-stat-cell {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.client-stat-tag {
+  min-width: 68px;
+  text-align: center;
+}
 .lan-list-bar {
   display: flex;
   flex-wrap: nowrap;

@@ -53,6 +53,16 @@ export function executeBizTemplate(data) {
   })
 }
 
+/** 批量对多台设备整包下发，data: { templateId, sns, params, username } */
+export function executeBizTemplateBatch(data) {
+  return request({
+    url: '/biz-template/execute-batch',
+    method: 'post',
+    data,
+    timeout: 120000
+  })
+}
+
 /** 下发记录列表 */
 export function fetchBizExecutions(params) {
   return request({

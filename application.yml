@@ -1,0 +1,154 @@
+server:
+  port: 8888
+
+spring:
+  application:
+    name: PilotACS
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://127.0.0.1:3306/acs?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    # 生产环境用环境变量覆盖（ACS_DB_USERNAME / ACS_DB_PASSWORD），冒号后为本地开发默认值
+    username: ${ACS_DB_USERNAME:root}
+    password: ${ACS_DB_PASSWORD:CHANGE_ME_DB_PASSWORD}
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 6379
+      database: 0
+      timeout: 5s
+      lettuce:
+        pool:
+          max-active: 16
+          max-idle: 8
+          min-idle: 2
+  jackson:
+    date-format: yyyy-MM-dd HH:mm:ss
+    time-zone: Asia/Shanghai
+  task:
+    scheduling:
+      pool:
+        # 只承载轻量兜底任务：Redis 派发队列消费、会话清扫、工单台账扫描。
+        # 下发并发不在这里——由 acs.cpe.delivery-threads 限流（虚拟线程）
+        size: 4
+
+# 对外公布的主机地址：内网登录二维码用它 + 管理端端口拼链接
+acs:
+  public-host: 127.0.0.1
+  # 可选：自建在线升级服务器地址（开源版默认留空，不主动外连）
+  upgrade:
+    server-base: ""
+  # 可选：自建公网穿透隧道服务器（逗号分隔 host:port，开源版默认留空不主动外连）
+  tunnel:
+    servers: ""
+    domain-suffix: ""
+  olt:
+    # 启动时自动补建表
+    auto-create-table: true
+    # 建连超时(毫秒)
+    connect-timeout-ms: 8000
+    # 登录超时(毫秒)，含等待账号/密码提示符
+    login-timeout-ms: 15000
+    # 单条命令等待提示符的超时(毫秒)
+    command-timeout-ms: 20000
+    # 每条命令的完整回显是否打进日志，true=开启
+    log-echo: false
+    # 单次采集留档的回显上限(字符)，超出截断
+    max-raw-output-chars: 60000
+  cpe:
+    # 设备侧 ACS URL 指向的路径列表（不带 /api，设备直连），每个路径都挂 CWMP 端点；
+    # CPE 端口上的任意其他路径（含不带路径的 http://host:9090/?sn=xxx）自动转发到第一个路径；
+    # 主端口 8888 上命中这些路径的请求一律拒绝，主端口只服务管理端 REST API。
+    paths: /acs,/ACS-server/ACS,/ACS-server/acs,/ACS-server/ACS-server,/ACS,/cwmp,/CWMP,/tr069,/TR069,/CPE,/cpe,/CPE-server,/CPE-server/cpe,/CPE-server/CPE,/CPE-server/CPE-server,/push
+    # CPE 独立监听端口（不同厂商设备配置的 ACS 端口不同）；
+    # 不占用 server 主端口 8888，主端口上的 CWMP 路径会被拒绝。
+    ports: 9090,8080,8012,6060,5481,9092,6890,9095,7013
+    # ACS 侧 Basic 认证账号，留空则不校验
+    auth-username: ""
+    auth-password: ""
+    # 会话空闲超时（秒）
+    session-timeout-seconds: 60
+    # 空 POST 挂起窗口（毫秒，master suspendForNextRpc 口径）：设备上报后把那一跳 HTTP
+    # 挂起等指令，指令入队 signal 立刻唤醒同跳下发（毫秒级，无需 CR 反踢）。
+    # 与 master 一致取 1.5s：指令不在窗口内到达也没关系——它已落在 cpe_task，
+    # 设备下一跳空 POST 会无条件装载；挂太久反而会撞上设备 HTTP 读超时
+    piggyback-wait-ms: 1500
+    # 最大同时下发的光猫台数（业务模板+工单共用），超出排队：小批量 3 台以内天然全并发，
+    # 万台规模限流 10 并发先到先做。虚拟线程承载，调大按 DB/设备侧承受能力
+    delivery-threads: 10
+    # 反向连接唤醒最大并发数（虚拟线程）：多台离线设备并行反踢
+    cr-threads: 8
+    # 单会话最大 RPC 往返数（防失控）
+    max-rpc-count: 255
+    # GetParameterValues 单批参数个数
+    gpv-batch-size: 32
+    # 设备参数树/机型模板库（template.pack 随包内置 resources/data，首次启动释放到运行目录）
+    sqlite-path: data/template.pack
+    # 台账/任务表是否启动时自动补建（MySQL，DDL 与 sql/mysql.sql 一致）
+    auto-create-table: true
+    # 反向连接（Connection Request）账号密码与超时
+    # 生产环境用环境变量覆盖（ACS_CR_USERNAME / ACS_CR_PASSWORD），避免弱默认凭据
+    cr-username: ${ACS_CR_USERNAME:itsm}
+    cr-password: ${ACS_CR_PASSWORD:itsm}
+    cr-timeout-ms: 3000
+    # 首次上报自动下发的周期 Inform 间隔（秒）
+    init-periodic-inform-seconds: 300
+    # 同步采集类接口等待设备回参的最大秒数
+    collect-timeout-seconds: 120
+    # SPV 下发受理成功后回读校验（追加 verify GPV 步，比对设备实际生效值，偏差记进任务结果）
+    spv-readback: true
+    # 会话生命周期 Redis TTL（秒）：cpe:session:{sn} 过期即会话销毁（仅合法报文续期，防僵尸会话）
+    session-ttl-seconds: 180
+    # CWMP 报文体积上限（字节），超出直接拒绝（Netty 聚合器硬切，防大报文 DoS）
+    max-body-bytes: 1048576
+    # SN 粒度令牌桶限流（cpe:limit:token:{sn}，风暴报文拦在 Redis 会话之外）
+    # 限流只作用于"无会话"的洪泛报文（建会话前的风暴保护，会话内往返不消耗令牌）
+    rate-limit-enabled: true
+    rate-limit-capacity: 20
+    rate-limit-refill-per-minute: 30
+    # 设备档案缓存 cpe:info:{sn} TTL（秒），Inform 落台账时同步覆写
+    device-info-ttl-seconds: 600
+    # 参数树缓存 cpe:params:tree:{sn} TTL（秒），落库时主动失效，TTL 只作兜底
+    param-tree-ttl-seconds: 600
+    # Redis 派发队列 tr069:queue:rpc 长度上限（LTRIM 封顶，防堆积膨胀）
+    task-queue-max-size: 10000
+
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto
+
+springdoc:
+  api-docs:
+    enabled: true
+knife4j:
+  enable: true
+  setting:
+    language: zh_cn
+
+logging:
+  level:
+    com.PilotACS: info
+    # 压掉框架噪音：DispatcherServlet 初始化、Tomcat 启动、连接池刷屏等只留 WARN 以上
+    org.springframework: warn
+    org.apache.catalina: warn
+    org.apache.tomcat: warn
+    org.apache.coyote: warn
+    com.baomidou.mybatisplus: warn
+    com.zaxxer.hikari: warn
+  pattern:
+    # 去掉时间中的 T，改为空格分隔
+    dateformat: "yyyy-MM-dd HH:mm:ss.SSS"
+  file:
+    # 相对路径：以运行目录为基准，start.bat 在 target 下启动，即 target/logs/acs.log
+    name: logs/PilotACS-log.log
+  logback:
+    rollingpolicy:
+      # 按天滚动，单文件 20MB，保留 30 天
+      file-name-pattern: logs/PilotACS-%d{yyyy-MM-dd}.%i.log
+      max-file-size: 20MB
+      max-history: 30
+      total-size-cap: 1GB

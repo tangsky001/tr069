@@ -1,128 +1,160 @@
 <template>
-  <div class="app-container">
-    <!-- 顶部：OLT 资源信息，下拉切换哪一台 -->
-    <el-card shadow="never" class="olt-top-card">
-      <div slot="header" class="olt-top-head">
-        <span class="olt-title">OLT/ONU 管理</span>
-        <div>
-          <el-button v-if="$has('olt:update')" type="primary" size="mini" icon="el-icon-plus" @click="openCreate">添加 OLT</el-button>
-          <el-button type="success" size="mini" icon="el-icon-refresh" :loading="loading" @click="loadList">刷新</el-button>
+  <div class="app-container olt-layout">
+    <!-- OLT 资源信息 + 厂商面板 -->
+    <div class="olt-main-col">
+      <el-card shadow="never" class="olt-top-card">
+        <div slot="header" class="olt-top-head">
+          <span class="olt-title">OLT/ONU 管理</span>
+          <div class="olt-head-actions">
+            <el-button
+              v-if="$has('olt:update')"
+              type="primary"
+              size="mini"
+              icon="el-icon-plus"
+              @click="openAddOlt"
+            >添加 OLT</el-button>
+            <el-button
+              v-if="$has('olt:update') && selectedId"
+              size="mini"
+              icon="el-icon-edit"
+              @click="openEditOlt"
+            >编辑</el-button>
+            <el-button
+              v-if="$has('olt:delete') && selectedId"
+              type="danger"
+              plain
+              size="mini"
+              icon="el-icon-delete"
+              @click="handleDeleteOlt"
+            >删除</el-button>
+            <el-button type="success" size="mini" icon="el-icon-refresh" :loading="loading" @click="loadList">刷新</el-button>
+          </div>
         </div>
-      </div>
 
-      <div v-if="!resources.length" class="olt-empty">
-        尚未添加 OLT。点击右上角「添加 OLT」填写地址与登录账号，保存时先用「测试连接」认厂商，
-        认出来后自动按厂商的面板展示。
-      </div>
+        <div v-if="!resources.length" class="olt-empty">
+          尚未添加 OLT。点击右上角「添加 OLT」录入设备，认出来后自动按厂商的面板展示。
+        </div>
 
-      <template v-else>
-        <div class="olt-res-row">
-          <span class="olt-label">OLT 资源信息：</span>
-          <el-select
-            v-model="selectedId"
-            size="small"
-            style="width:260px"
-            filterable
-            placeholder="请选择 OLT"
-          >
-            <el-option v-for="r in resources" :key="r.id" :label="r.name" :value="r.id" />
-          </el-select>
-          <el-input :value="selected.host" size="small" style="width:170px" disabled />
-          <el-button v-if="$has('olt:update')" type="primary" size="small" icon="el-icon-edit" :disabled="!selectedId" @click="openEdit">编辑</el-button>
-          <el-button
-            v-if="$has('olt:update')"
-            type="primary"
-            size="small"
-            icon="el-icon-refresh-right"
-            :loading="syncing"
-            :disabled="!selectedId"
-            @click="handleSync"
-          >同步</el-button>
-          <el-button
-            v-if="$has('olt:update')"
-            type="warning"
-            size="small"
-            icon="el-icon-cpu"
-            :loading="testing"
-            :disabled="!selectedId"
-            @click="handleTest"
-          >诊断测试</el-button>
-          <el-button v-if="$has('olt:delete')" type="danger" size="small" icon="el-icon-delete" :disabled="!selectedId" @click="handleDelete">删除</el-button>
-          <span class="olt-auto">
-            <el-switch v-model="autoRefresh" />
-            <span class="olt-auto-label">自动刷新</span>
-            <el-select v-model="pollSeconds" size="small" style="width:86px;margin-left:4px" :disabled="!autoRefresh">
-              <el-option :value="5" label="5 秒" />
-              <el-option :value="10" label="10 秒" />
-              <el-option :value="30" label="30 秒" />
-              <el-option :value="60" label="60 秒" />
+        <template v-else>
+          <div class="olt-res-row">
+            <span class="olt-label">OLT 资源信息：</span>
+            <el-select
+              v-model="selectedId"
+              size="small"
+              style="width:140px"
+              filterable
+              placeholder="请选择 OLT"
+            >
+              <el-option v-for="r in resources" :key="r.id" :label="r.name" :value="r.id" />
             </el-select>
-          </span>
-          <span class="olt-auto">
-            <el-switch v-model="keepalive" :disabled="!keepaliveReady" @change="handleKeepaliveChange" />
-            <span class="olt-auto-label">会话保活</span>
-            <el-select v-model="keepaliveMinutes" size="small" style="width:86px;margin-left:4px" :disabled="!keepalive || !keepaliveReady" @change="handleKeepaliveChange">
-              <el-option v-for="m in keepaliveMinuteOptions" :key="m" :value="m" :label="m + ' 分钟'" />
-            </el-select>
-          </span>
-        </div>
+            <el-input :value="selected.host" size="small" style="width:170px" disabled />
+            <el-button
+              v-if="$has('olt:update')"
+              type="primary"
+              size="small"
+              icon="el-icon-refresh-right"
+              :loading="syncing"
+              :disabled="!selectedId"
+              @click="handleSync"
+            >同步</el-button>
+            <el-button
+              v-if="$has('olt:update')"
+              type="warning"
+              size="small"
+              icon="el-icon-cpu"
+              :loading="testing"
+              :disabled="!selectedId"
+              @click="handleTest"
+            >诊断测试</el-button>
+            <el-button
+              v-if="$has('olt:update')"
+              type="danger"
+              plain
+              size="small"
+              icon="el-icon-switch-button"
+              :loading="rebooting"
+              :disabled="!selectedId"
+              @click="handleReboot"
+            >设备重启</el-button>
+            <el-button
+              v-if="$has('olt:update')"
+              type="success"
+              size="small"
+              icon="el-icon-download"
+              :loading="savingConfig"
+              :disabled="!selectedId"
+              @click="handleSaveConfig"
+            >保存配置</el-button>
+            <span class="olt-auto">
+              <el-switch v-model="autoRefresh" />
+              <span class="olt-auto-label">自动刷新</span>
+              <el-select v-model="pollSeconds" size="small" style="width:86px;margin-left:4px" :disabled="!autoRefresh">
+                <el-option :value="5" label="5 秒" />
+                <el-option :value="10" label="10 秒" />
+                <el-option :value="30" label="30 秒" />
+                <el-option :value="60" label="60 秒" />
+              </el-select>
+            </span>
+            <span class="olt-auto">
+              <el-switch v-model="keepalive" :disabled="!keepaliveReady" @change="handleKeepaliveChange" />
+              <span class="olt-auto-label">会话保活</span>
+              <el-select v-model="keepaliveMinutes" size="small" style="width:86px;margin-left:4px" :disabled="!keepalive || !keepaliveReady" @change="handleKeepaliveChange">
+                <el-option v-for="m in keepaliveMinuteOptions" :key="m" :value="m" :label="m + ' 分钟'" />
+              </el-select>
+            </span>
+          </div>
 
-        <div class="olt-meta-row">
-          <span>名称：<b>{{ selected.name || '-' }}</b></span>
-          <span>
-            厂商：
-            <el-tag v-if="selected.vendorLabel" size="mini" type="success">{{ selected.vendorLabel }}</el-tag>
-            <span v-else>未识别</span>
-          </span>
-          <span>型号：<b>{{ selected.model || '-' }}</b></span>
-          <span>背板型号：{{ selected.backplane || '-' }}</span>
-          <span>主控 MAC：{{ selected.macAddress || '-' }}</span>
-          <span>固件版本：{{ firmwareText }}</span>
-          <span>运行时长：{{ selected.uptime || '-' }}</span>
-          <span>
-            状态：
-            <el-tag :type="statusTag" size="mini">{{ statusText }}</el-tag>
-          </span>
-          <span>
-            最近同步：{{ selected.lastSyncAt || '未同步' }}
-            <span class="olt-auto-tip">（启动即采一次，之后每 5 分钟自动采集，页面自动刷新）</span>
-          </span>
-        </div>
+          <div class="olt-meta-row">
+            <span>名称：<b>{{ selected.name || '-' }}</b></span>
+            <span>
+              厂商：
+              <el-tag v-if="selected.vendorLabel" size="mini" type="success">{{ selected.vendorLabel }}</el-tag>
+              <span v-else>未识别</span>
+            </span>
+            <span>型号：<b>{{ selected.model || '-' }}</b></span>
+            <span>背板型号：{{ selected.backplane || '-' }}</span>
+            <span>主控 MAC：{{ selected.macAddress || '-' }}</span>
+            <span>固件版本：{{ firmwareText }}</span>
+            <span>运行时长：{{ selected.uptime || '-' }}</span>
+            <span>
+              状态：
+              <el-tag :type="statusTag" size="mini">{{ statusText }}</el-tag>
+            </span>
+            <span>
+              最近同步：{{ selected.lastSyncAt || '未同步' }}
+              <span class="olt-auto-tip">（启动即采一次，之后每 5 分钟自动采集，页面自动刷新）</span>
+            </span>
+          </div>
 
-        <div v-if="selected.lastError" class="olt-error">最近一次失败：{{ selected.lastError }}</div>
+          <div v-if="selected.lastError" class="olt-error">最近一次失败：{{ selected.lastError }}</div>
 
-        <div class="olt-foot-tip">
-          下面的面板按厂商自动切换面板，没认出来的先按通用视图展示
-          认出来后（「诊断测试」重新识别）会自己换过去。厂商是「测试连接」时用版本回显认出来的。
-        </div>
-      </template>
-    </el-card>
+          <div class="olt-foot-tip">
+            下面的面板按厂商自动切换面板，没认出来的先按通用视图展示
+            认出来后（「诊断测试」重新识别）会自己换过去。厂商是「测试连接」时用版本回显认出来的。
+          </div>
+        </template>
+      </el-card>
 
-    <!-- 主体：按下拉选中的厂商渲染对应视图，切设备当场换面板，不用来回跳页面 -->
-    <component
-      :is="vendorView"
-      v-if="selectedId"
-      :key="selectedId"
-      :device-id="selectedId"
-      embedded
-    />
+      <!-- 按厂商渲染对应视图，切设备当场换面板 -->
+      <component
+        :is="vendorView"
+        v-if="selectedId"
+        :key="selectedId"
+        :device-id="selectedId"
+        embedded
+      />
 
-    <olt-form-dialog
-      :visible.sync="formVisible"
-      :olt="editing"
-      @saved="handleSaved"
-    />
+      <olt-form-dialog :visible.sync="formVisible" :olt="editingOlt" @saved="onOltSaved" />
+    </div>
   </div>
 </template>
 
 <script>
-import OltFormDialog from './components/OltFormDialog'
-import { fetchOltList, deleteOlt, testOltById, quickSyncOlt, fetchOltSessionPool, setOltKeepalive } from '@/api/olt'
+import OltFormDialog from './components/common/OltFormDialog'
+import { fetchOltList, deleteOlt, testOltById, quickSyncOlt, fetchOltSessionPool, setOltKeepalive, saveOltConfig, rebootOlt } from '@/api/olt'
 import { componentOfVendor } from './vendors'
 
-/**
- * OLT 管理页：上面下拉选哪一台，下面就按厂商出哪一套面板。
- */
+/** OLT 管理页：增删改台账并按厂商渲染对应面板 */
 export default {
   name: 'OltManagement',
   components: { OltFormDialog },
@@ -131,33 +163,37 @@ export default {
       loading: false,
       syncing: false,
       testing: false,
+      savingConfig: false,
+      /** 设备重启下发中：按钮转圈防连点 */
+      rebooting: false,
+      /** 第一次确认后核对过的 web 超管密码：再次点击「设备重启」且确认后才真正下发 */
+      rebootPassword: '',
+      formVisible: false,
+      editingOlt: null,
       resources: [],
       selectedId: null,
-      formVisible: false,
-      editing: null,
-      // 台账列表的自动刷新（30 秒起），默认关；面板数据由视图自己按 10 秒拉
+      // 台账列表的自动刷新，默认关；面板数据由视图自己拉
       autoRefresh: false,
       pollSeconds: 30,
       pollTimer: null,
-      // Telnet 会话保活开关（后端长连接管理）：开 = 每台 OLT 一条长连接 + 定期 display client 探活；
-      // 关 = 连接 1 分钟没人用就 quit 退出登录。状态从后端取，取到前不允许切换
+      // Telnet 会话保活开关（后端长连接管理），状态从后端取，取到前不允许切换
       keepalive: false,
       keepaliveMinutes: 2,
-      // 可选的探活档位由后端给（后端只认这几档，页面不写死）
+      // 可选的探活档位由后端给，页面不写死
       keepaliveMinuteOptions: [],
       keepaliveReady: false
     }
   },
   computed: {
-    /** 下拉选中的那台；列表刷新后可能不在里面了（被删），退回空对象 */
+    /** 下拉选中的那台；列表刷新后可能已被删，退回空对象 */
     selected() {
       return this.resources.find(item => String(item.id) === String(this.selectedId)) || {}
     },
-    /** 按厂商挑视图组件：华为出华为面板，其它厂商（鸿升光/中兴/烽火…）都出第三方面板 */
+    /** 按厂商挑视图组件 */
     vendorView() {
       return componentOfVendor(this.selected.vendor)
     },
-    /** 固件版本串与状态中文/配色都由后端随台账视图给，台账页与详情页共用同一份口径 */
+    /** 固件版本与状态文案由后端统一下发 */
     firmwareText() {
       return this.selected.firmwareText || '-'
     },
@@ -183,6 +219,8 @@ export default {
     }
   },
   created() {
+    // 分组页「管理」跳转：?deviceId= 预选设备
+    this.preselectId = this.$route.query.deviceId || null
     this.loadList()
     this.loadSessionPool()
   },
@@ -190,6 +228,37 @@ export default {
     this.stopPolling()
   },
   methods: {
+    openAddOlt() {
+      this.editingOlt = null
+      this.formVisible = true
+    },
+    openEditOlt() {
+      if (!this.selected || !this.selected.id) return
+      this.editingOlt = this.selected
+      this.formVisible = true
+    },
+    onOltSaved(saved) {
+      if (saved && saved.id) {
+        this.selectedId = saved.id
+      }
+      this.loadList()
+    },
+    handleDeleteOlt() {
+      if (!this.selected || !this.selected.id) return
+      const target = this.selected
+      this.$confirm('确认删除 OLT「' + (target.name || target.host) + '」？删除后关联板卡与采集记录一并清除。', '删除 OLT', {
+        type: 'warning',
+        confirmButtonText: '删除',
+        cancelButtonText: '取消'
+      })
+        .then(() => deleteOlt(target.id))
+        .then(() => {
+          this.$message.success('OLT 已删除')
+          this.selectedId = null
+          this.loadList()
+        })
+        .catch(() => {})
+    },
     startPolling() {
       this.stopPolling()
       this.pollTimer = setInterval(() => {
@@ -207,7 +276,13 @@ export default {
       return fetchOltList()
         .then(res => {
           this.resources = res.data || []
-          // 还没选、或者选的那台已经没了（被删），就默认选第一台
+          // 从分组页「管理」跳过来时带 deviceId，直接选中这台设备
+          if (this.preselectId && this.resources.some(item => String(item.id) === String(this.preselectId))) {
+            this.selectedId = this.preselectId
+            this.preselectId = null
+            return
+          }
+          // 还没选、或选中的那台已被删，就默认选第一台
           if (!this.selectedId || !this.resources.some(item => String(item.id) === String(this.selectedId))) {
             this.selectedId = this.resources.length ? this.resources[0].id : null
           }
@@ -223,14 +298,14 @@ export default {
         .then(res => {
           const data = res.data || {}
           this.keepalive = !!data.keepaliveEnabled
-          // 分钟档位与可选清单都由后端算好（后端会把非整档就近落档），页面不再换算
+          // 分钟档位由后端算好，页面不再换算
           this.keepaliveMinutes = data.keepaliveMinutes || 2
           this.keepaliveMinuteOptions = data.keepaliveMinuteOptions || []
           this.keepaliveReady = true
         })
         .catch(() => {})
     },
-    /** 切换保活开关/周期：成不了功就把开关回退，并提示后端的拒绝原因 */
+    /** 切换保活开关/周期：失败就把开关回退 */
     handleKeepaliveChange() {
       if (!this.keepaliveReady) return
       const target = this.keepalive
@@ -238,7 +313,7 @@ export default {
         .then(res => {
           const data = res.data || {}
           this.keepalive = !!data.keepaliveEnabled
-          // 长连接模式与空闲退出时长都是后端常量，文案按返回的数字说，不写死「1 分钟」
+          // 文案按后端返回的数字生成，不写死
           this.$message.success(target
             ? '会话保活已开启：每台 OLT 保持 1 条长连接常驻登录，' +
               this.keepaliveMinutes + ' 分钟探活一次'
@@ -248,30 +323,7 @@ export default {
           this.keepalive = !target
         })
     },
-    openCreate() {
-      this.editing = null
-      this.formVisible = true
-    },
-    openEdit() {
-      this.editing = this.selected
-      this.formVisible = true
-    },
-    /**
-     * 保存后刷新台账：新加的直接选中它（面板按刚认出的厂商出），
-     * 编辑的保持选中；厂商变了的话下面那块面板会自动换成新厂商那套。
-     */
-    handleSaved(saved) {
-      this.formVisible = false
-      const wasEdit = !!this.editing
-      this.loadList().then(() => {
-        if (saved) {
-          this.selectedId = saved.id
-        }
-        if (wasEdit) {
-          this.$message.success('已保存' + (saved && saved.vendorLabel ? '，当前面板：' + saved.vendorLabel : ''))
-        }
-      })
-    },
+
     handleTest() {
       if (!this.selectedId) return
       this.testing = true
@@ -303,18 +355,76 @@ export default {
           this.syncing = false
         })
     },
-    handleDelete() {
-      const name = this.selected.name || this.selected.host
-      this.$confirm('删除后该 OLT 的板卡与采集记录将一并清理，是否继续？', '删除 OLT：' + name, {
-        confirmButtonText: '删除',
-        cancelButtonText: '取消',
-        type: 'warning'
-      })
-        .then(() => deleteOlt(this.selectedId))
+
+    /** 保存配置：下发 save 写 flash，掉电不丢；写盘要几十秒，先确认再发 */
+    handleSaveConfig() {
+      if (!this.selectedId) return
+      this.$confirm(
+        '把当前运行配置写入 OLT 的 flash，掉电后配置不丢。写盘要几十秒且期间设备不接其它操作，是否继续？',
+        '保存配置',
+        { confirmButtonText: '保存', cancelButtonText: '取消', type: 'warning' }
+      )
         .then(() => {
-          this.$message.success('已删除')
-          this.selectedId = null
-          return this.loadList()
+          this.savingConfig = true
+          return saveOltConfig(this.selectedId)
+        })
+        .then(() => {
+          this.$message.success('已保存到设备 flash，回显见下方面板的「采集记录」')
+          this.loadList()
+        })
+        .catch(e => {
+          if (e === 'cancel') return
+          this.$message.error((e && e.message) || '保存配置失败')
+        })
+        .finally(() => {
+          this.savingConfig = false
+        })
+    },
+    /** 设备重启三段防误触：确认业务中断 → 核验超管密码 → 再次点击最终确认 */
+    handleReboot() {
+      if (!this.selectedId) return
+      if (this.rebootPassword) {
+        // 密码已核对，这里是最终确认
+        this.$confirm(
+          '超级管理员密码已核对。最后确认：重启将导致所有 ONT 业务中断，确定立即下发重启命令？',
+          '设备重启',
+          { type: 'warning', confirmButtonText: '是', cancelButtonText: '否' }
+        )
+          .then(() => {
+            const password = this.rebootPassword
+            this.rebootPassword = ''
+            this.rebooting = true
+            return rebootOlt(this.selectedId, password)
+          })
+          .then(() => {
+            this.$message.success('重启命令已下发，设备正在重启；业务恢复需几分钟，稍后点「同步」确认')
+            this.loadList()
+          })
+          .catch(e => {
+            if (e === 'cancel' || e === 'close') return
+            // 业务错误已由 request 拦截器统一提示
+          })
+          .finally(() => {
+            this.rebooting = false
+          })
+        return
+      }
+      this.$confirm(
+        '确定需要重启 OLT 设备吗？这样会导致所有 ONT 业务中断。',
+        '设备重启',
+        { type: 'warning', confirmButtonText: '是', cancelButtonText: '否' }
+      )
+        .then(() => this.$prompt('请输入 web 超级管理员密码，授权本次重启', '设备重启', {
+          inputType: 'password',
+          inputPlaceholder: '当前登录账号的密码',
+          inputPattern: /\S+/,
+          inputErrorMessage: '密码不能为空',
+          confirmButtonText: '确定',
+          cancelButtonText: '取消'
+        }))
+        .then(({ value }) => {
+          this.rebootPassword = value
+          this.$message.info('密码已核对，请再次点击「设备重启」做最终确认')
         })
         .catch(() => {})
     }
@@ -325,6 +435,19 @@ export default {
 <style lang="scss" scoped>
 @import '~@/styles/olt.scss';
 
+.olt-layout {
+  display: flex;
+  gap: 16px;
+}
+.olt-main-col {
+  flex: 1;
+  min-width: 0;
+}
+.olt-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .olt-foot-tip {
   margin-top: 10px;
   color: #909399;

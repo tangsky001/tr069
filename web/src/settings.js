@@ -1,6 +1,6 @@
 module.exports = {
 
-  title: 'PilotACS TR069 管理端',
+  title: 'PilotACS TR069 管理端 · Java开源版',
 
   /**
    * @type {boolean} true | false

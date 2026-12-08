@@ -131,7 +131,7 @@ docker compose version
 说明：
 
 - 建表脚本本身不建库，脚本会先 `CREATE DATABASE IF NOT EXISTS tr_acs`
-- 数据库连不上时会提示输入 root 密码（默认取 `application.yml` 里的 `Qq123456`）
+- 数据库连不上时会提示输入 root 密码（默认取 `application.yml` 里的 `CHANGE_ME_DB_PASSWORD`）
 - 前端构建自动带 `NODE_OPTIONS=--openssl-legacy-provider`，兼容新版 Node
 - 启动用 `nohup`（Linux/macOS）/ 后台进程（Windows），PID 记在 `scripts/pilotacs.pid`
 - 日志落在仓库根的 `log/`（`ACS_LOG.LOG` 是核心事件，`stdout.log` 是完整输出）
@@ -197,7 +197,7 @@ $env:MYSQL_PASSWORD = 'yourpwd'
 | `MYSQL_PORT` | `3306` | 数据库端口 |
 | `MYSQL_DATABASE` | `tr_acs` | 库名 |
 | `MYSQL_USER` | `root` | 账号 |
-| `MYSQL_PASSWORD` | `Qq123456` | 密码 |
+| `MYSQL_PASSWORD` | `CHANGE_ME_DB_PASSWORD` | 密码 |
 | `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` | `127.0.0.1` / `6379` / 空 | Redis 连接 |
 | `ACS_PUBLIC_HOST` | 自动探测 | **光猫回连地址** |
 | `JAVA_OPTS` | `-Xms512m -Xmx1024m` | JVM 参数 |

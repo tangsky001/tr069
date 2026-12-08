@@ -34,12 +34,32 @@
         <el-col :span="8"><span class="k">产品型号</span><span class="v">{{ device.productClass || '-' }}</span></el-col>
         <el-col :span="8"><span class="k">软件版本</span><span class="v">{{ device.softwareVersion || '-' }}</span></el-col>
         <el-col :span="8"><span class="k">硬件版本</span><span class="v">{{ device.hardwareVersion || '-' }}</span></el-col>
-        <el-col :span="8"><span class="k">运营商</span><span class="v">{{ device.isp || '-' }} {{ device.ispVersion || '' }}</span></el-col>
+        <el-col :span="8"><span class="k">运营商</span><span class="v">{{ device.ispText || device.isp || '-' }} {{ device.ispVersion || '' }}</span></el-col>
         <el-col :span="8"><span class="k">设备类型</span><span class="v">{{ device.deviceType || '-' }}</span></el-col>
         <el-col :span="8"><span class="k">根节点</span><span class="v">{{ device.rootNode || '-' }}</span></el-col>
         <el-col :span="8"><span class="k">CWMP 版本</span><span class="v">{{ device.cwmpVersion || '-' }}</span></el-col>
         <el-col :span="8"><span class="k">认证方式</span><span class="v">{{ device.authType || '-' }}</span></el-col>
         <el-col :span="8"><span class="k">状态</span><span class="v">{{ device.status || '-' }}</span></el-col>
+        <el-col :span="24">
+          <span class="k">机型参数</span>
+          <span class="v">
+            <el-tag v-if="device.sn" :type="device.adapted ? 'success' : 'warning'" size="small">
+              {{ device.adapted ? '已就绪' : '未下载' }}
+            </el-tag>
+            <span v-if="device.adapted && device.adaptedModelKey" class="model-key">
+              {{ device.adaptedModelKey }}{{ device.adaptedSource === 'cloud' ? '（云端机型库）' : '' }}
+            </span>
+            <el-button
+              v-if="device.sn && (!device.adapted || device.adaptedSource === 'cloud') && $has('device:update')"
+              type="primary"
+              size="mini"
+              icon="el-icon-download"
+              :loading="modelSyncing"
+              style="margin-left:8px"
+              @click="syncModelFromCloud"
+            >{{ device.adapted ? '刷新云端参数' : '从云端下载参数' }}</el-button>
+          </span>
+        </el-col>
         <el-col :span="24"><span class="k">最近上报</span><span class="v">{{ formatTime(device.lastContactTime) }}</span></el-col>
         <el-col :span="24"><span class="k">连接请求地址</span><span class="v">{{ device.connectionRequestUrl || '-' }}</span></el-col>
       </el-row>
@@ -102,7 +122,8 @@
 
 <script>
 import {
-  fetchDeviceDetail, fetchDeviceStatus, dispatchRpc, fetchRpcMethods, fetchPollConfig
+  fetchDeviceDetail, fetchDeviceStatus, dispatchRpc, fetchRpcMethods, fetchPollConfig,
+  syncDeviceModelFromCloud
 } from '@/api/device'
 import { fetchRpcResult } from '@/api/rpc'
 import DeviceBusinessPanel from '@/components/DeviceBusinessPanel'
@@ -114,6 +135,7 @@ export default {
     return {
       loading: false,
       rpcLoading: false,
+      modelSyncing: false,
       // 台账里查不到该 SN 时记下原因，页面顶部给可读的提示而不是只弹一下红条
       loadError: '',
       device: {},
@@ -174,6 +196,26 @@ export default {
         this.loadError = (e && (e.message || e.msg)) || '设备不存在'
       } finally {
         this.loading = false
+      }
+    },
+    /** 从云端已审核机型库下载当前设备型号参数树，成功后重新加载以刷新适配状态 */
+    async syncModelFromCloud() {
+      this.modelSyncing = true
+      try {
+        const res = await syncDeviceModelFromCloud(this.sn)
+        const data = res.data || {}
+        if (data.found) {
+          this.$message.success(data.message || '已从云端下载机型参数')
+          await this.load()
+        } else if (data.status === 'NOT_FOUND') {
+          this.$message.warning(data.message || '云端机型库暂未收录该型号，请联系官方适配')
+        } else {
+          this.$message.warning(data.message || '从云端下载机型参数失败，请稍后重试')
+        }
+      } catch (e) {
+        /* 请求层已提示错误 */
+      } finally {
+        this.modelSyncing = false
       }
     },
     async loadStatus() {
@@ -275,6 +317,10 @@ export default {
 <style scoped>
 .section {
   margin-top: 16px;
+}
+.model-key {
+  margin-left: 8px;
+  color: #606266;
 }
 .kv .k {
   display: inline-block;

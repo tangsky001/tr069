@@ -1,0 +1,361 @@
+/**
+ * @author: tangsky001
+ * @date:   2026年11月19日
+ *
+ */
+
+package com.PilotACS.cpe.redis;
+
+import com.PilotACS.cpe.config.CpeProperties;
+import com.PilotACS.cpe.service.ConnectionRequestService.KickResult;
+import com.PilotACS.common.log.Logs;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * 任务派发通知队列 tr069:queue:rpc（可靠队列）。
+ * <p>
+ * 入队 LPUSH 后即时唤醒异步单飞消费（毫秒级延迟，500ms 定时扫描作可靠兜底），
+ * 消费 RPOPLPUSH 到处理中队列，处理成功后 LREM 确认；
+ * 失败有限次重试，进程重启时把处理中队列里未确认的消息回收到主队列。
+ * 队列满时不丢弃已有通知，而是返回 false 让调用方降级直接唤醒。
+ * （兼容 Redis 3.0：不使用 LMOVE / BLMOVE）
+ */
+@Component
+public class RedisTaskQueue {
+
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    /** 单轮最多派发条数 */
+    private static final int MAX_BATCH = 200;
+
+    /** 单条消息最大重试次数 */
+    private static final int MAX_RETRY = 3;
+
+    /** 启动回收时最多搬运条数（防止异常数据导致死循环） */
+    private static final int MAX_RECOVER = 10000;
+
+    /** 处理中队列：消费时先转移到这里，确认后删除 */
+    public static final String PROCESSING_QUEUE = CpeRedisKeys.TASK_QUEUE + ":processing";
+    public static final String PROCESSING_SINCE = PROCESSING_QUEUE + ":since";
+    private static final DefaultRedisScript<Long> ACK = new DefaultRedisScript<>("""
+            local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
+            redis.call('HDEL', KEYS[2], ARGV[1])
+            return removed
+            """, Long.class);
+    private static final DefaultRedisScript<Long> REQUEUE = new DefaultRedisScript<>("""
+            if redis.call('LREM', KEYS[1], 1, ARGV[1]) == 1 then
+              redis.call('LPUSH', KEYS[2], ARGV[2])
+              redis.call('HDEL', KEYS[3], ARGV[1])
+              return 1
+            end
+            return 0
+            """, Long.class);
+    private final AtomicLong busyCount = new AtomicLong();
+
+    private final StringRedisTemplate template;
+    private final CpeProperties props;
+    private final DispatchHandler handler;
+
+    /** 是否已完成启动回收 */
+    private volatile boolean recovered = false;
+    private volatile boolean stopped = false;
+    private final AtomicBoolean draining = new AtomicBoolean(false);
+    private final AtomicBoolean drainRequested = new AtomicBoolean(false);
+    private final AtomicInteger consecutiveFailures = new AtomicInteger();
+    private final AtomicLong lastResetAtMs = new AtomicLong();
+
+    public RedisTaskQueue(StringRedisTemplate template,
+                          CpeProperties props, DispatchHandler handler) {
+        this.template = template;
+        this.props = props;
+        this.handler = handler;
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        stopped = true;
+    }
+
+    /** 消费处理器：拿到 {sn, taskId} 后做反向唤醒 */
+    public interface DispatchHandler {
+        KickResult dispatch(String sn, long taskId);
+    }
+
+    /** 任务入队；入队后即时异步触发消费，消除定时轮询空等延迟；Redis 故障或队列已满返回 false（调用方降级直接唤醒） */
+    public boolean enqueue(String sn, long taskId) {
+        try {
+            int cap = Math.max(100, props.getTaskQueueMaxSize());
+            Long len = template.opsForList().size(CpeRedisKeys.TASK_QUEUE);
+            if (len != null && len >= cap) {
+                Logs.warn(Logs.Module.CPE_PUSH, "任务派发队列已满（降级直接唤醒）", "sn", sn, "任务", taskId,
+                        "队列长度", len, "上限", cap);
+                return false;
+            }
+            template.opsForList().leftPush(CpeRedisKeys.TASK_QUEUE, toMessage(sn, taskId, 0));
+            consecutiveFailures.set(0);
+            signalDrain();
+            return true;
+        } catch (Exception e) {
+            onRedisFailure(e);
+            Logs.warn(Logs.Module.CPE_PUSH, "任务派发入队失败（降级直接唤醒）", "sn", sn, "任务", taskId,
+                    "原因", e.getMessage());
+            return false;
+        }
+    }
+
+    /** 合并唤醒异步消费（单飞虚拟线程，避免每次入队干等定时周期） */
+    private void signalDrain() {
+        if (stopped) {
+            return;
+        }
+        drainRequested.set(true);
+        if (draining.compareAndSet(false, true)) {
+            Thread.ofVirtual().name("redis-task-drain").start(this::drainLoop);
+        }
+    }
+
+    /** 派发兜底线程：每 500ms 兜底消费（处理启动回收、失败重试或外部写入），队列空即返回 */
+    @Scheduled(fixedDelay = 500)
+    public void drain() {
+        if (stopped) {
+            return;
+        }
+        drainRequested.set(true);
+        if (draining.compareAndSet(false, true)) {
+            drainLoop();
+        }
+    }
+
+    private void drainLoop() {
+        while (!stopped) {
+            try {
+                while (!stopped && drainRequested.getAndSet(false)) {
+                    drainOnce();
+                }
+            } finally {
+                draining.set(false);
+            }
+            if (!stopped && drainRequested.get() && draining.compareAndSet(false, true)) {
+                continue;
+            }
+            return;
+        }
+    }
+
+    private void drainOnce() {
+        if (!recovered) {
+            recoverProcessing();
+            if (!recovered) {
+                return;
+            }
+        }
+        int processed = 0;
+            for (int i = 0; i < MAX_BATCH && !stopped; i++) {
+                String msg;
+                try {
+                    msg = template.opsForList().rightPopAndLeftPush(CpeRedisKeys.TASK_QUEUE, PROCESSING_QUEUE);
+                    consecutiveFailures.set(0);
+                } catch (Exception e) {
+                    onRedisFailure(e);
+                    Logs.warn(Logs.Module.CPE_PUSH, "任务派发队列消费失败", "原因", e.getMessage());
+                    return;
+                }
+                if (msg == null) {
+                    return;
+                }
+                try {
+                    template.opsForHash().put(PROCESSING_SINCE, msg, String.valueOf(System.currentTimeMillis()));
+                } catch (Exception e) {
+                    Logs.warn(Logs.Module.CPE_PUSH, "派发租约记录失败，交由回收扫描补记", "原因", e.getMessage());
+                    return;
+                }
+                processed++;
+                if (!handleOne(msg)) {
+                    return;
+                }
+            }
+        if (!stopped && processed >= MAX_BATCH) {
+            drainRequested.set(true);
+        }
+    }
+
+    /** 处理单条消息：成功确认，失败原子回队。 */
+    private boolean handleOne(String msg) {
+        String sn;
+        long taskId;
+        int retry;
+        try {
+            Map<?, ?> m = JSON.readValue(msg, Map.class);
+            Object rawSn = m.get("sn");
+            sn = rawSn == null ? null : String.valueOf(rawSn);
+            taskId = m.get("taskId") instanceof Number n ? n.longValue() : 0;
+            retry = m.get("retry") instanceof Number r ? r.intValue() : 0;
+        } catch (Exception e) {
+            Logs.warn(Logs.Module.CPE_PUSH, "派发消息格式错误，已丢弃", "消息", msg, "原因", e.getMessage());
+            ack(msg);
+            return true;
+        }
+        if (sn == null || sn.isBlank() || "null".equals(sn) || taskId <= 0) {
+            Logs.warn(Logs.Module.CPE_PUSH, "派发消息缺少 sn/taskId，已丢弃", "消息", msg);
+            ack(msg);
+            return true;
+        }
+        try {
+            KickResult result = handler.dispatch(sn, taskId);
+            if (result == KickResult.BUSY) {
+                requeue(msg, msg);
+                Logs.warn(Logs.Module.CPE_PUSH, "反向唤醒忙碌，通知回队", "累计BUSY", busyCount.incrementAndGet());
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return false;
+            }
+            ack(msg);
+        } catch (Exception e) {
+            if (retry + 1 > MAX_RETRY) {
+                ack(msg);
+                Logs.warn(Logs.Module.CPE_PUSH, "派发重试次数用尽，任务保留在库中等设备下次 Inform 装载",
+                        "sn", sn, "任务", taskId, "重试", retry, "原因", e.getMessage());
+                return true;
+            }
+            try {
+                requeue(msg, toMessage(sn, taskId, retry + 1));
+                Logs.warn(Logs.Module.CPE_PUSH, "派发失败，稍后重试", "sn", sn, "任务", taskId,
+                        "第几次重试", retry + 1, "原因", e.getMessage());
+            } catch (Exception se) {
+                Logs.warn(Logs.Module.CPE_PUSH, "派发重试消息序列化失败", "sn", sn, "任务", taskId,
+                        "原因", se.getMessage());
+            }
+            return false;
+        }
+        return true;
+    }
+
+    private void requeue(String original, String replacement) {
+        template.execute(REQUEUE, List.of(PROCESSING_QUEUE, CpeRedisKeys.TASK_QUEUE, PROCESSING_SINCE),
+                original, replacement);
+    }
+
+    @Scheduled(fixedDelay = 30000)
+    public void recoverExpired() {
+        if (stopped) {
+            return;
+        }
+        try {
+            long now = System.currentTimeMillis();
+            List<String> pending = template.opsForList().range(PROCESSING_QUEUE, 0, 999);
+            if (pending == null) {
+                return;
+            }
+            for (String msg : pending) {
+                Object since = template.opsForHash().get(PROCESSING_SINCE, msg);
+                if (since == null) {
+                    template.opsForHash().putIfAbsent(PROCESSING_SINCE, msg, String.valueOf(now));
+                } else if (now - Long.parseLong(since.toString()) > 60_000) {
+                    requeue(msg, msg);
+                }
+            }
+        } catch (Exception e) {
+            onRedisFailure(e);
+            Logs.warn(Logs.Module.CPE_PUSH, "派发租约回收失败，下轮重试", "原因", e.getMessage());
+        }
+    }
+
+    /** 确认：从处理中队列删除 */
+    private void ack(String msg) {
+        try {
+            template.execute(ACK, List.of(PROCESSING_QUEUE, PROCESSING_SINCE), msg);
+        } catch (Exception e) {
+            Logs.warn(Logs.Module.CPE_PUSH, "派发消息确认失败", "消息", msg, "原因", e.getMessage());
+        }
+    }
+
+    /** 启动回收：把上次进程未确认的消息放回主队列 */
+    private void recoverProcessing() {
+        try {
+            int moved = 0;
+            List<String> pending = template.opsForList().range(PROCESSING_QUEUE, 0, MAX_RECOVER - 1);
+            if (pending != null) {
+                for (String msg : pending) {
+                    Long result = template.execute(REQUEUE,
+                            List.of(PROCESSING_QUEUE, CpeRedisKeys.TASK_QUEUE, PROCESSING_SINCE), msg, msg);
+                    if (Long.valueOf(1).equals(result)) {
+                        moved++;
+                    }
+                }
+            }
+            if (moved > 0) {
+                Logs.info(Logs.Module.CPE_PUSH, "已回收未确认的派发消息", "条数", moved);
+            }
+            recovered = true;
+            consecutiveFailures.set(0);
+        } catch (Exception e) {
+            onRedisFailure(e);
+            Logs.warn(Logs.Module.CPE_PUSH, "派发消息回收失败，下轮重试", "原因", e.getMessage());
+        }
+    }
+
+    /** 连续超时或断连时主动重置 Lettuce 共享连接，避免 Windows 休眠/控制台暂停后永久假死 */
+    private void onRedisFailure(Exception e) {
+        if (!isTimeoutOrDisconnect(e)) {
+            return;
+        }
+        int fails = consecutiveFailures.incrementAndGet();
+        if (fails < 3) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long prev = lastResetAtMs.get();
+        if (now - prev < 10_000L || !lastResetAtMs.compareAndSet(prev, now)) {
+            return;
+        }
+        consecutiveFailures.set(0);
+        if (template.getConnectionFactory() instanceof LettuceConnectionFactory lcf) {
+            try {
+                lcf.resetConnection();
+                Logs.warn(Logs.Module.CPE_PUSH, "Redis 连续超时，已重置 Lettuce 共享连接触发重连",
+                        "连续失败", fails, "原因", e.getMessage());
+            } catch (Exception resetEx) {
+                Logs.warn(Logs.Module.CPE_PUSH, "重置 Lettuce 共享连接失败", "原因", resetEx.getMessage());
+            }
+        }
+    }
+
+    private static boolean isTimeoutOrDisconnect(Throwable t) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            String name = cur.getClass().getSimpleName();
+            if (name.contains("Timeout") || name.contains("ConnectionFailure")) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null && msg.toLowerCase(java.util.Locale.ROOT).contains("timed out")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String toMessage(String sn, long taskId, int retry) throws Exception {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("sn", sn);
+        m.put("taskId", taskId);
+        m.put("retry", retry);
+        m.put("ts", System.currentTimeMillis());
+        return JSON.writeValueAsString(m);
+    }
+}

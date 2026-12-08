@@ -51,7 +51,7 @@
             placeholder="全部"
             style="width: 180px"
           >
-            <el-option v-for="s in statusOptions" :key="s" :label="statusLabel(s)" :value="s" />
+            <el-option v-for="s in statusOptions" :key="s.code" :label="s.label" :value="s.code" />
           </el-select>
         </el-form-item>
         <el-form-item>
@@ -81,6 +81,11 @@
         </template>
       </el-table-column>
       <el-table-column label="工单名称" prop="worklistName" min-width="140" show-overflow-tooltip />
+      <el-table-column label="工单类型" width="105">
+        <template slot-scope="{ row }">
+          <el-tag :type="bizTypeLevel(row.bizType)" size="small" effect="plain">{{ bizTypeText(row.bizType) }}</el-tag>
+        </template>
+      </el-table-column>
       <el-table-column label="房间号" width="100">
         <template slot-scope="{ row }">
           <span>{{ row.roomNo || '-' }}</span>
@@ -166,17 +171,6 @@
         <el-form-item label="设备唯一标识" prop="sn">
           <el-input v-model="createForm.sn" clearable placeholder="SN 或 MAC 或 LOID" />
         </el-form-item>
-        <el-form-item label="分组">
-          <el-select
-            v-model="createForm.groupId"
-            filterable
-            clearable
-            placeholder="=== 选择分组 ==="
-            style="width: 100%"
-          >
-            <el-option v-for="g in groupOptions" :key="g.id" :label="g.name" :value="g.id" />
-          </el-select>
-        </el-form-item>
         <el-form-item label="房间号">
           <el-input v-model="createForm.roomNo" clearable placeholder="可选" />
         </el-form-item>
@@ -189,7 +183,7 @@
             style="width: 100%"
             @change="onTemplateChange"
           >
-            <el-option-group label="业务模板">
+            <el-option-group v-if="bizTemplates.length" label="业务模板">
               <el-option
                 v-for="t in bizTemplates"
                 :key="'biz-' + t.id"
@@ -197,13 +191,16 @@
                 :value="'biz:' + t.id"
               />
             </el-option-group>
-            <el-option-group label="配置模板">
+            <el-option-group v-if="configTemplates.length" label="配置模板">
               <el-option
-                v-for="c in categories"
-                :key="'config-' + c.code"
-                :label="c.label"
-                :value="'config:' + c.code"
-              />
+                v-for="t in configTemplates"
+                :key="'cfg-' + t.id"
+                :label="t.groupName ? t.groupName + ' / ' + t.name : t.name"
+                :value="'cfg:' + t.id"
+              >
+                <span>{{ t.groupName ? t.groupName + ' / ' + t.name : t.name }}</span>
+                <span class="option-hint">{{ t.categoryLabel || t.category }}</span>
+              </el-option>
             </el-option-group>
           </el-select>
         </el-form-item>
@@ -225,6 +222,7 @@
             <el-option label="复位下发工单" value="reset" />
             <el-option label="重启下发工单" value="reboot" />
           </el-select>
+          <div class="type-hint">{{ bizTypeHint(createForm.worklistType) }}</div>
         </el-form-item>
         <el-form-item label="扩展属性">
           <el-input v-model="createForm.extra" clearable placeholder="可选" />
@@ -293,8 +291,9 @@
 </template>
 
 <script>
-import { fetchInstances, fetchSteps, fetchWorklistStatuses, fetchTemplateMeta, fetchVariables, createWorklist, updateWorklist, deleteWorklist } from '@/api/worklist'
+import { fetchInstances, fetchSteps, fetchWorklistStatuses, fetchVariables, createWorklist, updateWorklist, deleteWorklist } from '@/api/worklist'
 import { fetchBizTemplates } from '@/api/bizTemplate'
+import { fetchConfigTemplates } from '@/api/configTemplate'
 
 /**
  * 工单：横向筛选条 + 执行记录列表。
@@ -326,11 +325,10 @@ export default {
       // 新增工单弹窗
       createVisible: false,
       creating: false,
-      categories: [],
+      configTemplates: [],
       bizTemplates: [],
       variables: [],
-      groupOptions: [],
-      createForm: { sn: '', groupId: '', roomNo: '', templateSel: '', values: {}, worklistType: 'normal', extra: '', remark: '', active: true },
+      createForm: { sn: '', roomNo: '', templateSel: '', values: {}, worklistType: 'normal', extra: '', remark: '', active: true },
       createRules: {
         sn: [{ required: true, message: '请输入设备唯一标识', trigger: 'blur' }],
         templateSel: [{ required: true, message: '请选择业务模板', trigger: 'change' }]
@@ -388,29 +386,28 @@ export default {
     goCreate() {
       this.openCreate()
     },
-    /** 打开新增弹窗：模板清单懒加载，弹窗各拉一次 */
+    /** 打开新增弹窗：每次拉取最新业务模板与配置模板，避免新建模板后看不到 */
     openCreate() {
       this.createVisible = true
-      if (this.categories.length === 0) {
-        fetchTemplateMeta()
-          .then(res => { this.categories = (res && res.data && res.data.categories) || [] })
-          .catch(() => {})
-      }
-      if (this.bizTemplates.length === 0) {
-        fetchBizTemplates()
-          .then(res => {
-            // 列表返回 { template, items } 结构，模板本体在 template 字段里，
-            // 拍平后再过滤：停用的业务模板不允许下发，不进下拉
-            this.bizTemplates = ((res && res.data) || [])
-              .map(d => d.template || {})
-              .filter(t => t.enabled !== false)
-          })
-          .catch(() => {})
-      }
+      fetchConfigTemplates({})
+        .then(res => {
+          this.configTemplates = ((res && res.data) || [])
+            .filter(t => t && t.enabled !== false)
+        })
+        .catch(() => { this.configTemplates = [] })
+      fetchBizTemplates()
+        .then(res => {
+          // 列表返回 { template, items } 结构，模板本体在 template 字段里，
+          // 拍平后再过滤：停用的业务模板不允许下发，不进下拉
+          this.bizTemplates = ((res && res.data) || [])
+            .map(d => d.template || {})
+            .filter(t => t.enabled !== false)
+        })
+        .catch(() => { this.bizTemplates = [] })
       this.resetCreateForm()
     },
     resetCreateForm() {
-      this.createForm = { sn: '', groupId: '', roomNo: '', templateSel: '', values: {}, worklistType: 'normal', extra: '', remark: '', active: true }
+      this.createForm = { sn: '', roomNo: '', templateSel: '', values: {}, worklistType: 'normal', extra: '', remark: '', active: true }
       this.variables = []
       if (this.$refs.createForm) {
         this.$refs.createForm.clearValidate()
@@ -419,12 +416,17 @@ export default {
     onTemplateChange(value) {
       this.createForm.values = {}
       this.variables = []
-      if (!value || !value.startsWith('config:')) {
+      if (!value || !value.startsWith('cfg:')) {
         // 业务模板是整包下发，不需要单填业务参数
         return
       }
-      // 配置模板的变量清单由后端按业务类型给，新增业务不用改页面
-      fetchVariables(value.slice('config:'.length))
+      const tplId = Number(value.slice('cfg:'.length))
+      const tpl = this.configTemplates.find(t => t.id === tplId)
+      if (!tpl || !tpl.category) {
+        return
+      }
+      // 配置模板的变量清单由后端按业务类型给，填写项覆盖模板字段，留空沿用模板原值
+      fetchVariables(tpl.category)
         .then(res => { this.variables = (res && res.data) || [] })
         .catch(() => {})
     },
@@ -438,7 +440,6 @@ export default {
       // 分组 / 房间号 / 工单类型 / 扩展属性 / 备注 / 激活先随 payload 提交，
       // 后端暂不识别的字段会被忽略，补齐后自动生效
       const extras = {
-        groupId: this.createForm.groupId || null,
         roomNo: this.createForm.roomNo || null,
         worklistType: this.createForm.worklistType,
         extra: this.createForm.extra || null,
@@ -462,10 +463,17 @@ export default {
             ...extras
           })
         } else {
-          // 配置模板：建单接口
+          // 配置模板：携带实际 templateId 与对应 category 建单
+          const tplId = Number(sel.slice('cfg:'.length))
+          const tpl = this.configTemplates.find(t => t.id === tplId)
+          if (!tpl) {
+            this.$message.warning('所选配置模板不存在，请刷新后重试')
+            return
+          }
           await createWorklist({
             sn: this.createForm.sn.trim(),
-            category: sel.slice('config:'.length),
+            category: (tpl.category || '').toUpperCase(),
+            templateId: tpl.id,
             values: this.createForm.values,
             worklistDesc: '',
             ...extras
@@ -541,19 +549,25 @@ export default {
       this.statuses = []
       this.load()
     },
-    statusLabel(status) {
-      // 下拉项中文跟随后端列表页同款对照；枚举没认出的原样展示
-      const map = {
-        build: '构建中', bind: '绑定中', reserve: '预约中', standby: '等待执行',
-        running: '执行中', sending: '下发中', success: '成功',
-        fail: '失败', failed: '失败', abnormal: '异常', expire: '已过期'
-      }
-      return map[status] || status
-    },
     execTimeText(row) {
       const start = row.timeExecStartText || row.timeInitText || '-'
       const end = row.timeExecFinishText || '-'
       return start + ' ~ ' + end
+    },
+    bizTypeText(type) {
+      if (type === 'reset') return '复位下发'
+      if (type === 'reboot') return '重启下发'
+      return '普通工单'
+    },
+    bizTypeLevel(type) {
+      if (type === 'reset') return 'warning'
+      if (type === 'reboot') return 'primary'
+      return 'info'
+    },
+    bizTypeHint(type) {
+      if (type === 'reset') return '首次下发后保持生效，光猫恢复出厂（0 BOOTSTRAP）上线时自动重新下发'
+      if (type === 'reboot') return '首次下发后保持生效，光猫外部重启（1 BOOT）或恢复出厂上线时自动重新下发'
+      return '一次性下发所选业务模板或配置模板，执行完成后不再自动重发'
     },
     async viewSteps(row) {
       try {
@@ -618,6 +632,18 @@ export default {
   margin-left: 12px;
   color: #909399;
   font-size: 12px;
+}
+.type-hint {
+  margin-top: 4px;
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.option-hint {
+  float: right;
+  color: #909399;
+  font-size: 12px;
+  margin-left: 12px;
 }
 .block-title {
   margin: 8px 0 4px;

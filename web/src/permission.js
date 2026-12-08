@@ -80,3 +80,19 @@ router.afterEach(() => {
   // finish progress bar
   NProgress.done()
 })
+
+// 分片加载失败多因换包后页面仍是旧版本：带时间戳重新拉取首页（绕过浏览器与代理缓存），
+// 30 秒内只自动刷新一次防止循环，仍失败则提示强制刷新
+router.onError((error) => {
+  NProgress.done()
+  const msg = (error && (error.message || String(error))) || ''
+  if (!/ChunkLoadError|Loading (?:CSS )?chunk [\w-]+ failed|Unexpected token '<'/i.test(msg)) return
+  const key = 'pilotacs_chunk_reload_at'
+  const last = Number(sessionStorage.getItem(key)) || 0
+  if (Date.now() - last > 30000) {
+    sessionStorage.setItem(key, String(Date.now()))
+    window.location.replace(window.location.pathname + '?_v=' + Date.now() + window.location.hash)
+  } else {
+    Message.error('页面版本与服务端不一致，请按 Ctrl+F5 强制刷新后重试')
+  }
+})
