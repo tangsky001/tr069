@@ -3132,6 +3132,14 @@ public class IntentDeliveryService {
                 boolean hasValidTaggedSample = curVlan != null && curVlan.matches("[1-9]\\d*")
                         && curMode != null && !curMode.isBlank() && !"0".equals(curMode.trim());
                 String taggedMode = hasValidTaggedSample ? curMode.trim() : "2";
+                if (hasValidTaggedSample && enableLeaf != null) {
+                    String curEnable = data.value(refLinkBase + enableLeaf);
+                    if (curEnable == null || curEnable.isBlank()) {
+                        // 已生效的 tagged 样本里启用叶子为空（如 Raisecom X_CT-COM_WANGPONLinkConfig.Enable 恒回读空串）：
+                        // 固件不实现该叶子，写 1 必然回读不一致导致整包失败，不下发
+                        enableLeaf = null;
+                    }
+                }
                 LinkConfigRef ref = new LinkConfigRef(linkObj, refLinkBase, vlanLeaf, modeLeaf, enableLeaf, prioLeaf, taggedMode);
                 if (hasValidTaggedSample) {
                     return ref;

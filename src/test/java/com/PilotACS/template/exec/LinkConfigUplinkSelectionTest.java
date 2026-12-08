@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 /** 同一 WANConnectionDevice 下同时存在以太网与 PON 链路对象时（如 Raisecom MSG2100E-UPON），按 WANAccessType 选生效的那一套。 */
 class LinkConfigUplinkSelectionTest {
@@ -45,6 +46,17 @@ class LinkConfigUplinkSelectionTest {
         assertEquals("VLANIDMark", ref.vlanLeaf());
         assertEquals("Mode", ref.modeLeaf());
         assertEquals("2", ref.taggedMode());
+        assertNull(ref.enableLeaf(), "样本里 Enable 恒为空串的固件不应下发 Enable");
+    }
+
+    @Test
+    void keepsEnableLeafWhenSampleReportsValue() {
+        DeviceData d = raisecomTree("GPON");
+        for (String cd : new String[]{"1", "2"}) {
+            d.put(new CpeParam(CD_PREFIX + cd + ".X_CT-COM_WANGPONLinkConfig.Enable", "1", "boolean", false, true, 1L));
+        }
+        IntentDeliveryService.LinkConfigRef ref = IntentDeliveryService.findLinkConfigRef(d, CD_PREFIX, List.of(1, 2), true);
+        assertEquals("Enable", ref.enableLeaf());
     }
 
     @Test
