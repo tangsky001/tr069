@@ -53,7 +53,8 @@ public class ConnectionRequestService {
     private static final long KICK_INFORM_WINDOW_MS = 60_000L;
     /** 反向连接已应答后等待设备回连 Inform 的确认窗口，超时重踢 */
     private static final long KICK_CONFIRM_MS = 20_000L;
-    private static final int MIN_WAKE_CONCURRENCY = 64;
+    private static final int MIN_WAKE_CONCURRENCY = 128;
+    private static final int MAX_WAKE_CONCURRENCY = 512;
     private static final java.security.SecureRandom SECURE_RANDOM = new java.security.SecureRandom();
 
     private enum WakeOutcome {
@@ -96,13 +97,13 @@ public class ConnectionRequestService {
                 });
             }
             if (wakeExecutor == null || wakeExecutor.isShutdown()) {
-                int configured = props == null ? 8 : props.getCrThreads();
-                int concurrency = Math.max(MIN_WAKE_CONCURRENCY, configured);
+                int configured = props == null ? MIN_WAKE_CONCURRENCY : props.getCrThreads();
+                int concurrency = Math.min(MAX_WAKE_CONCURRENCY, Math.max(MIN_WAKE_CONCURRENCY, configured));
                 // 反向连接使用阻塞 Socket；使用可空闲回收的弹性守护线程池，
-                // 既保证 64+ 台离线光猫单波次并行唤醒与 Connection: close 兼容，又绝不钉死虚拟线程载体池
+                // 既保证 128~512 台离线光猫高并发并行唤醒与 Connection: close 兼容，又绝不钉死虚拟线程载体池
                 ThreadPoolExecutor pool = new ThreadPoolExecutor(
                         concurrency, concurrency, 30L, TimeUnit.SECONDS,
-                        new LinkedBlockingQueue<>(4096),
+                        new LinkedBlockingQueue<>(8192),
                         r -> {
                             Thread t = new Thread(r, "cr-wake-" + WAKE_THREAD_SEQ.incrementAndGet());
                             t.setDaemon(true);

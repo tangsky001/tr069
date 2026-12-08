@@ -92,10 +92,11 @@ public class WorklistDeliveryService {
     /** 定时扫描滚动游标（防止前 200 条离线工单永久饿死后续工单） */
     private final AtomicLong lastScannedId = new AtomicLong(0L);
 
-    private static final int MIN_DELIVERY_CONCURRENCY = 64;
-    private static final int MIN_WAKE_CONCURRENCY = 64;
-    private static final int MAX_PENDING_WORKLISTS = 1024;
-    private static final int MAX_PENDING_WAKES = 1024;
+    private static final int MIN_DELIVERY_CONCURRENCY = 128;
+    private static final int MAX_DELIVERY_CONCURRENCY = 512;
+    private static final int MIN_WAKE_CONCURRENCY = 128;
+    private static final int MAX_PENDING_WORKLISTS = 2048;
+    private static final int MAX_PENDING_WAKES = 2048;
 
     private final AtomicInteger pendingWorklists = new AtomicInteger();
     private final AtomicInteger pendingWakes = new AtomicInteger();
@@ -115,14 +116,16 @@ public class WorklistDeliveryService {
 
     private synchronized void ensureExecutors() {
         if (worker == null || worker.isShutdown()) {
-            int configured = cpeProps == null ? 10 : cpeProps.getDeliveryThreads();
-            workerPermits = new Semaphore(Math.max(MIN_DELIVERY_CONCURRENCY, configured));
+            int configured = cpeProps == null ? MIN_DELIVERY_CONCURRENCY : cpeProps.getDeliveryThreads();
+            int concurrency = Math.min(MAX_DELIVERY_CONCURRENCY, Math.max(MIN_DELIVERY_CONCURRENCY, configured));
+            workerPermits = new Semaphore(concurrency);
             worker = Executors.newThreadPerTaskExecutor(
                     Thread.ofVirtual().name("worklist-delivery-", 1).factory());
         }
         if (wakeExecutor == null || wakeExecutor.isShutdown()) {
-            int crConfigured = cpeProps == null ? 8 : cpeProps.getCrThreads();
-            wakePermits = new Semaphore(Math.max(MIN_WAKE_CONCURRENCY, crConfigured));
+            int crConfigured = cpeProps == null ? MIN_WAKE_CONCURRENCY : cpeProps.getCrThreads();
+            int wakeConcurrency = Math.min(MAX_DELIVERY_CONCURRENCY, Math.max(MIN_WAKE_CONCURRENCY, crConfigured));
+            wakePermits = new Semaphore(wakeConcurrency);
             wakeExecutor = Executors.newThreadPerTaskExecutor(
                     Thread.ofVirtual().name("worklist-wake-", 1).factory());
         }

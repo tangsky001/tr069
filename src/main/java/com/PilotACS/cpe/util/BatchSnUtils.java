@@ -11,7 +11,7 @@ import java.util.Set;
 /** 批量 SN 入参解析与上限校验 */
 public final class BatchSnUtils {
 
-    public static final int MAX_BATCH_SNS = 200;
+    public static final int MAX_BATCH_SNS = 600;
 
     private BatchSnUtils() {
     }

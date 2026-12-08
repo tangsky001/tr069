@@ -17,9 +17,14 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -39,7 +44,10 @@ public class RedisTaskQueue {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     /** 单轮最多派发条数 */
-    private static final int MAX_BATCH = 200;
+    private static final int MAX_BATCH = 512;
+
+    /** 单轮并行派发虚拟线程并发上限（既支撑 500 光猫波次唤醒，又控制 DB/Redis 峰值连接数） */
+    private static final int MAX_DRAIN_CONCURRENCY = 64;
 
     /** 单条消息最大重试次数 */
     private static final int MAX_RETRY = 3;
@@ -76,6 +84,8 @@ public class RedisTaskQueue {
     private final AtomicBoolean drainRequested = new AtomicBoolean(false);
     private final AtomicInteger consecutiveFailures = new AtomicInteger();
     private final AtomicLong lastResetAtMs = new AtomicLong();
+    private final Semaphore dispatchPermits = new Semaphore(MAX_DRAIN_CONCURRENCY);
+    private volatile ExecutorService dispatchExecutor;
 
     public RedisTaskQueue(StringRedisTemplate template,
                           CpeProperties props, DispatchHandler handler) {
@@ -84,9 +94,27 @@ public class RedisTaskQueue {
         this.handler = handler;
     }
 
+    private ExecutorService ensureDispatchExecutor() {
+        ExecutorService exec = dispatchExecutor;
+        if (exec != null && !exec.isShutdown()) {
+            return exec;
+        }
+        synchronized (this) {
+            if (dispatchExecutor == null || dispatchExecutor.isShutdown()) {
+                dispatchExecutor = Executors.newThreadPerTaskExecutor(
+                        Thread.ofVirtual().name("redis-task-dispatch-", 1).factory());
+            }
+            return dispatchExecutor;
+        }
+    }
+
     @PreDestroy
     public void shutdown() {
         stopped = true;
+        ExecutorService exec = dispatchExecutor;
+        if (exec != null) {
+            exec.shutdownNow();
+        }
     }
 
     /** 消费处理器：拿到 {sn, taskId} 后做反向唤醒 */
@@ -163,37 +191,88 @@ public class RedisTaskQueue {
             }
         }
         int processed = 0;
-            for (int i = 0; i < MAX_BATCH && !stopped; i++) {
-                String msg;
-                try {
-                    msg = template.opsForList().rightPopAndLeftPush(CpeRedisKeys.TASK_QUEUE, PROCESSING_QUEUE);
-                    consecutiveFailures.set(0);
-                } catch (Exception e) {
-                    onRedisFailure(e);
-                    Logs.warn(Logs.Module.CPE_PUSH, "任务派发队列消费失败", "原因", e.getMessage());
-                    return;
-                }
-                if (msg == null) {
-                    return;
-                }
-                try {
-                    template.opsForHash().put(PROCESSING_SINCE, msg, String.valueOf(System.currentTimeMillis()));
-                } catch (Exception e) {
-                    Logs.warn(Logs.Module.CPE_PUSH, "派发租约记录失败，交由回收扫描补记", "原因", e.getMessage());
-                    return;
-                }
-                processed++;
-                if (!handleOne(msg)) {
-                    return;
-                }
+        AtomicBoolean pauseBatch = new AtomicBoolean(false);
+        AtomicBoolean hitBusy = new AtomicBoolean(false);
+        List<Future<?>> futures = new ArrayList<>();
+        ExecutorService exec = ensureDispatchExecutor();
+        for (int i = 0; i < MAX_BATCH && !stopped && !pauseBatch.get(); i++) {
+            try {
+                dispatchPermits.acquire();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
             }
-        if (!stopped && processed >= MAX_BATCH) {
+            if (stopped || pauseBatch.get()) {
+                dispatchPermits.release();
+                break;
+            }
+            String msg;
+            try {
+                msg = template.opsForList().rightPopAndLeftPush(CpeRedisKeys.TASK_QUEUE, PROCESSING_QUEUE);
+                consecutiveFailures.set(0);
+            } catch (Exception e) {
+                dispatchPermits.release();
+                onRedisFailure(e);
+                Logs.warn(Logs.Module.CPE_PUSH, "任务派发队列消费失败", "原因", e.getMessage());
+                break;
+            }
+            if (msg == null) {
+                dispatchPermits.release();
+                break;
+            }
+            try {
+                template.opsForHash().put(PROCESSING_SINCE, msg, String.valueOf(System.currentTimeMillis()));
+            } catch (Exception e) {
+                dispatchPermits.release();
+                Logs.warn(Logs.Module.CPE_PUSH, "派发租约记录失败，交由回收扫描补记", "原因", e.getMessage());
+                break;
+            }
+            processed++;
+            try {
+                futures.add(exec.submit(() -> {
+                    try {
+                        DispatchOutcome outcome = handleOne(msg);
+                        if (outcome == DispatchOutcome.BUSY) {
+                            hitBusy.set(true);
+                            pauseBatch.set(true);
+                        } else if (outcome == DispatchOutcome.RETRY) {
+                            pauseBatch.set(true);
+                        }
+                    } finally {
+                        dispatchPermits.release();
+                    }
+                }));
+            } catch (RuntimeException submitEx) {
+                dispatchPermits.release();
+                requeue(msg, msg);
+                break;
+            }
+        }
+        for (Future<?> f : futures) {
+            try {
+                f.get();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Exception ignore) {
+            }
+        }
+        if (hitBusy.get() && !stopped) {
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (!stopped && !pauseBatch.get() && processed >= MAX_BATCH) {
             drainRequested.set(true);
         }
     }
 
+    private enum DispatchOutcome { OK, BUSY, RETRY }
+
     /** 处理单条消息：成功确认，失败原子回队。 */
-    private boolean handleOne(String msg) {
+    private DispatchOutcome handleOne(String msg) {
         String sn;
         long taskId;
         int retry;
@@ -206,24 +285,19 @@ public class RedisTaskQueue {
         } catch (Exception e) {
             Logs.warn(Logs.Module.CPE_PUSH, "派发消息格式错误，已丢弃", "消息", msg, "原因", e.getMessage());
             ack(msg);
-            return true;
+            return DispatchOutcome.OK;
         }
         if (sn == null || sn.isBlank() || "null".equals(sn) || taskId <= 0) {
             Logs.warn(Logs.Module.CPE_PUSH, "派发消息缺少 sn/taskId，已丢弃", "消息", msg);
             ack(msg);
-            return true;
+            return DispatchOutcome.OK;
         }
         try {
             KickResult result = handler.dispatch(sn, taskId);
             if (result == KickResult.BUSY) {
                 requeue(msg, msg);
                 Logs.warn(Logs.Module.CPE_PUSH, "反向唤醒忙碌，通知回队", "累计BUSY", busyCount.incrementAndGet());
-                try {
-                    Thread.sleep(200);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-                return false;
+                return DispatchOutcome.BUSY;
             }
             ack(msg);
         } catch (Exception e) {
@@ -231,7 +305,7 @@ public class RedisTaskQueue {
                 ack(msg);
                 Logs.warn(Logs.Module.CPE_PUSH, "派发重试次数用尽，任务保留在库中等设备下次 Inform 装载",
                         "sn", sn, "任务", taskId, "重试", retry, "原因", e.getMessage());
-                return true;
+                return DispatchOutcome.OK;
             }
             try {
                 requeue(msg, toMessage(sn, taskId, retry + 1));
@@ -241,9 +315,9 @@ public class RedisTaskQueue {
                 Logs.warn(Logs.Module.CPE_PUSH, "派发重试消息序列化失败", "sn", sn, "任务", taskId,
                         "原因", se.getMessage());
             }
-            return false;
+            return DispatchOutcome.RETRY;
         }
-        return true;
+        return DispatchOutcome.OK;
     }
 
     private void requeue(String original, String replacement) {

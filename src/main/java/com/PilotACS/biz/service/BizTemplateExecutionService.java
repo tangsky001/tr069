@@ -49,8 +49,9 @@ import java.util.concurrent.locks.ReentrantLock;
 @RequiredArgsConstructor
 public class BizTemplateExecutionService {
 
-    private static final int MIN_DELIVERY_CONCURRENCY = 64;
-    private static final int MAX_PENDING_TASKS = 1024;
+    private static final int MIN_DELIVERY_CONCURRENCY = 128;
+    private static final int MAX_DELIVERY_CONCURRENCY = 512;
+    private static final int MAX_PENDING_TASKS = 2048;
 
     private static final Set<String> WAN_SENSITIVE_WILDCARD_KEYS = Set.of(
             "vlan_id", "service_list", "username", "password",
@@ -102,8 +103,9 @@ public class BizTemplateExecutionService {
         if (executor != null && !executor.isShutdown()) {
             return;
         }
-        int configured = cpeProps == null ? 10 : cpeProps.getDeliveryThreads();
-        concurrencyPermits = new Semaphore(Math.max(MIN_DELIVERY_CONCURRENCY, configured));
+        int configured = cpeProps == null ? MIN_DELIVERY_CONCURRENCY : cpeProps.getDeliveryThreads();
+        int concurrency = Math.min(MAX_DELIVERY_CONCURRENCY, Math.max(MIN_DELIVERY_CONCURRENCY, configured));
+        concurrencyPermits = new Semaphore(concurrency);
         executor = Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("biz-template-exec-", 1).factory());
     }

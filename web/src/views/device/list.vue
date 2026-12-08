@@ -2132,8 +2132,8 @@ export default {
     async batchExecuteBizTemplate(sns, templateId) {
       if (this.bizBatchSubmitting || this.bizBatchPolling) return
       sns = [...new Set(sns.map(sn => sn.trim()).filter(Boolean))]
-      if (sns.length > 200) {
-        this.$message.warning('单次最多支持 200 台设备，请分批下发')
+      if (sns.length > 600) {
+        this.$message.warning('单次最多支持 600 台设备，请分批下发')
         return
       }
       const biz = this.bizTemplates.find(b => b.template && b.template.id === templateId)

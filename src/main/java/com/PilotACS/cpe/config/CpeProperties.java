@@ -34,10 +34,10 @@ public class CpeProperties {
     private int piggybackWaitMs = 1500;
 
     /** 最大并发下发台数（业务模板/工单共用） */
-    private int deliveryThreads = 10;
+    private int deliveryThreads = 128;
 
     /** 反向连接（CR）唤醒最大并发数 */
-    private int crThreads = 8;
+    private int crThreads = 128;
 
     /** 单会话最大 RPC 往返数 */
     private int maxRpcCount = 255;

@@ -34,8 +34,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 @RequiredArgsConstructor
 public class DispatchService {
 
-    private static final int MIN_DELIVERY_CONCURRENCY = 64;
-    private static final int MAX_PENDING_TASKS = 1024;
+    private static final int MIN_DELIVERY_CONCURRENCY = 128;
+    private static final int MAX_DELIVERY_CONCURRENCY = 512;
+    private static final int MAX_PENDING_TASKS = 2048;
 
     private final CpeStore store;
     private final TaskService taskService;
@@ -58,8 +59,9 @@ public class DispatchService {
         if (tplExecutor != null && !tplExecutor.isShutdown()) {
             return;
         }
-        int configured = cpeProps == null ? 10 : cpeProps.getDeliveryThreads();
-        tplPermits = new Semaphore(Math.max(MIN_DELIVERY_CONCURRENCY, configured));
+        int configured = cpeProps == null ? MIN_DELIVERY_CONCURRENCY : cpeProps.getDeliveryThreads();
+        int concurrency = Math.min(MAX_DELIVERY_CONCURRENCY, Math.max(MIN_DELIVERY_CONCURRENCY, configured));
+        tplPermits = new Semaphore(concurrency);
         tplExecutor = Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("dispatch-template-", 1).factory());
     }

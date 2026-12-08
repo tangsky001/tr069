@@ -10,6 +10,12 @@ spring:
     # 生产环境用环境变量覆盖（ACS_DB_USERNAME / ACS_DB_PASSWORD），冒号后为本地开发默认值
     username: ${ACS_DB_USERNAME:root}
     password: ${ACS_DB_PASSWORD:CHANGE_ME_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 64
+      minimum-idle: 16
+      connection-timeout: 15000
+      idle-timeout: 300000
+      max-lifetime: 1800000
   data:
     redis:
       host: 127.0.0.1
@@ -18,9 +24,9 @@ spring:
       timeout: 5s
       lettuce:
         pool:
-          max-active: 16
-          max-idle: 8
-          min-idle: 2
+          max-active: 64
+          max-idle: 32
+          min-idle: 8
   jackson:
     date-format: yyyy-MM-dd HH:mm:ss
     time-zone: Asia/Shanghai
@@ -72,11 +78,10 @@ acs:
     # 与 master 一致取 1.5s：指令不在窗口内到达也没关系——它已落在 cpe_task，
     # 设备下一跳空 POST 会无条件装载；挂太久反而会撞上设备 HTTP 读超时
     piggyback-wait-ms: 1500
-    # 最大同时下发的光猫台数（业务模板+工单共用），超出排队：小批量 3 台以内天然全并发，
-    # 万台规模限流 10 并发先到先做。虚拟线程承载，调大按 DB/设备侧承受能力
-    delivery-threads: 10
-    # 反向连接唤醒最大并发数（虚拟线程）：多台离线设备并行反踢
-    cr-threads: 8
+    # 最大同时下发的光猫台数（业务模板+工单共用），虚拟线程承载，支持 500 台光猫高并发波次下发
+    delivery-threads: 128
+    # 反向连接唤醒最大并发数（弹性守护线程池）：多台离线设备并行反踢
+    cr-threads: 128
     # 单会话最大 RPC 往返数（防失控）
     max-rpc-count: 255
     # GetParameterValues 单批参数个数

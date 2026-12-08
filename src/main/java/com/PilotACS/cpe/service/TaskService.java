@@ -27,8 +27,8 @@ import java.util.concurrent.Semaphore;
 @RequiredArgsConstructor
 public class TaskService {
 
-    /** 同步等待名额上限（支撑 50~200+ 台并发整包/工单编排与回读等待，避免满额提前返回导致误判超时撤单） */
-    private static final int MAX_WAITERS = 512;
+    /** 同步等待名额上限（支撑 500+ 台并发整包/工单编排与回读等待，避免满额提前返回导致误判超时撤单） */
+    private static final int MAX_WAITERS = 1024;
     private static final com.fasterxml.jackson.databind.ObjectMapper JSON =
             new com.fasterxml.jackson.databind.ObjectMapper();
 
