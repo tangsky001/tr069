@@ -1497,6 +1497,13 @@ public class CpeStore {
     }
 
     /** 某设备某类型在队/在跑的任务数 */
+    /** 某设备所有在队/在跑的库内任务数（人工下发、采集、模板等） */
+    public int countActiveTasks(String sn) {
+        Integer n = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM cpe_task WHERE sn = ? AND status IN ('queued','running')", Integer.class, sn);
+        return n == null ? 0 : n;
+    }
+
     public int countActiveTasks(String sn, String type) {
         Integer n = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM cpe_task WHERE sn = ? AND type = ? AND status IN ('queued','running')",

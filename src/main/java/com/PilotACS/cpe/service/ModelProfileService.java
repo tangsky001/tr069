@@ -252,7 +252,7 @@ public class ModelProfileService {
     }
 
     /** 树不完整时把全树探测以纯会话内瞬态任务（taskId=0，不写 MySQL cpe_task）插进当前会话队列 */
-    private void probeInSession(CwmpSession s) {
+    void probeInSession(CwmpSession s) {
         String sn = s.getSn();
         Map<String, CpeParam> stored = store.loadParams(sn);
         int count = Math.max(stored.size(), s.getData().all().size());
@@ -263,7 +263,13 @@ public class ModelProfileService {
         }
         boolean alreadyQueued = s.getQueue().stream()
                 .anyMatch(r -> TaskPlanner.TYPE_ADAPT_PROBE.equals(r.getType()));
-        if (alreadyQueued || store.countActiveTasks(sn, "AdaptProbe") > 0) {
+        if (alreadyQueued) {
+            return;
+        }
+        // 后台补采只在设备空闲时做：库里有排队/在跑任务（人工下发、模板、适配测试）时让它们先跑，
+        // 否则自动探测会排在队首，整树 GPN 一旦拖垮会话，人工任务就一直排不上
+        if (store.countActiveTasks(sn) > 0) {
+            Logs.debug(Logs.Module.CPE_PUSH, "设备有排队任务，本会话不插入后台自动探测", "sn", sn);
             return;
         }
         if (!tryBeginAutoProbe(sn)) {
