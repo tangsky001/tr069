@@ -53,9 +53,7 @@ public class TaskService {
     public long createTask(String sn, String type, Map<String, Object> params, String createdBy) {
         long id;
         boolean enqueuedInSession = false;
-        var lock = cwmpService.lockFor(sn);
-        lock.lock();
-        try {
+        try (var lock = cwmpService.lockFor(sn)) {
             if (IDEMPOTENT_TYPES.contains(type)) {
                 long existing = store.findActiveTaskId(sn, type);
                 if (existing > 0) {
@@ -64,8 +62,8 @@ public class TaskService {
                 }
             }
             id = store.insertTask(sn, type, params == null ? Map.of() : params, createdBy);
-            CwmpSession session = cwmpService.findSessionBySn(sn);
-            if (session != null && !session.isEnded()) {
+            CwmpSession session = cwmpService.findTaskSession(sn);
+            if (session != null) {
                 try {
                     Map<String, Object> row = store.getTask(id);
                     String root = BusinessPaths.detectRoot(session.getData(), props.getDefaultRootNode());
@@ -80,8 +78,6 @@ public class TaskService {
                     throw e;
                 }
             }
-        } finally {
-            lock.unlock();
         }
         if (!enqueuedInSession) {
             try {
@@ -135,8 +131,8 @@ public class TaskService {
         if (sn == null || sn.isBlank() || taskId <= 0) {
             return;
         }
-        CwmpSession session = cwmpService.findSessionBySn(sn);
-        if (session != null && !session.isEnded()) {
+        CwmpSession session = cwmpService.findTaskSession(sn);
+        if (session != null) {
             session.signalWork();
             return;
         }
@@ -151,9 +147,7 @@ public class TaskService {
         if (taskId <= 0 || sn == null || sn.isBlank()) {
             return false;
         }
-        var lock = cwmpService.lockFor(sn);
-        lock.lock();
-        try {
+        try (var lock = cwmpService.lockFor(sn)) {
             CwmpSession session = cwmpService.findSessionBySn(sn);
             if (session != null && !session.isEnded()) {
                 if (session.getCurrent() != null && session.getCurrent().getTaskId() == taskId) {
@@ -169,8 +163,6 @@ public class TaskService {
                 Logs.info(Logs.Module.CPE_PUSH, "排队任务已撤销", "sn", sn, "任务", taskId, "原因", reason);
             }
             return cancelled;
-        } finally {
-            lock.unlock();
         }
     }
 
@@ -178,6 +170,10 @@ public class TaskService {
     public Map<String, Object> awaitTask(long taskId, int timeoutSeconds) {
         WaitResult result = awaitTerminal(taskId, Duration.ofSeconds(Math.max(1, timeoutSeconds)));
         return result.outcome() == WaitOutcome.TERMINAL ? result.task() : store.getTask(taskId);
+    }
+
+    public static boolean isTerminalStatus(Object status) {
+        return "success".equals(status) || "fail".equals(status) || "cancelled".equals(status);
     }
 
     public WaitResult awaitTerminal(long taskId, Duration timeout) {
@@ -193,8 +189,7 @@ public class TaskService {
                 if (task == null) {
                     return new WaitResult(WaitOutcome.TIMEOUT, null);
                 }
-                String status = str(task.get("status"));
-                if ("success".equals(status) || "fail".equals(status)) {
+                if (isTerminalStatus(task.get("status"))) {
                     return new WaitResult(WaitOutcome.TERMINAL, store.getTask(taskId));
                 }
                 long remain = (deadline - System.nanoTime()) / 1_000_000;
@@ -231,7 +226,4 @@ public class TaskService {
         return new LinkedHashMap<>();
     }
 
-    private String str(Object o) {
-        return o == null ? null : String.valueOf(o);
-    }
 }

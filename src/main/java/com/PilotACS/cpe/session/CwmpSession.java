@@ -145,6 +145,12 @@ public class CwmpSession {
         return Math.min(Math.max(t, 30_000L), 30 * 60_000L);
     }
 
+    /** 未结束且仍可接住排队任务；最后一个在飞 RPC 收口前仍保留会话。 */
+    public boolean canAcceptTasks(long defaultTimeoutMs, int maxRpcCount) {
+        return !ended && state != STATE_CREATED && !expired(effectiveTimeout(defaultTimeoutMs))
+                && (rpcCount < maxRpcCount || pending != null);
+    }
+
     /** 会话是否还有活干 */
     public boolean hasWork() {
         return !queue.isEmpty() || (current != null && !current.finished());

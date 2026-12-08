@@ -1167,7 +1167,7 @@ public class IntentDeliveryService {
         long delayMs = 1000;
         Map<String, Object> status = result.task();
         while (System.nanoTime() < deadline) {
-            if (status != null && ("success".equals(status.get("status")) || "fail".equals(status.get("status")))) {
+            if (status != null && TaskService.isTerminalStatus(status.get("status"))) {
                 return new TaskService.WaitResult(TaskService.WaitOutcome.TERMINAL, store.getTask(taskId));
             }
             long remain = (deadline - System.nanoTime()) / 1_000_000;

@@ -318,8 +318,8 @@ public class InitProvisionService {
                 return;
             }
             long taskId = schedule(s, sig, targetUrl);
-            trackScheduled(sn, sig);
             if (taskId > 0) {
+                trackScheduled(sn, sig);
                 Logs.info(Logs.Module.CPE_PUSH, "首次上报，第一时间下发 ACS URL、反向连接账密与周期上报",
                         "sn", sn, "任务", taskId,
                         "acsUrl", targetUrl == null ? "(跳过)" : targetUrl,
@@ -454,13 +454,18 @@ public class InitProvisionService {
         if (taskId <= 0) {
             return 0L;
         }
-        Map<String, Object> row = store.getTask(taskId);
-        if (row == null) {
-            return 0L;
+        try {
+            Map<String, Object> row = store.getTask(taskId);
+            if (row == null) {
+                throw new IllegalStateException("已建初始化任务无法读取: " + taskId);
+            }
+            TaskRun run = planner.build(row, s.getData(), root, s.getModelParams());
+            s.getQueue().addFirst(run);
+            return taskId;
+        } catch (RuntimeException e) {
+            store.updateTask(taskId, "fail", "0", "初始化任务组装失败: " + e.getMessage(), null);
+            throw e;
         }
-        TaskRun run = planner.build(row, s.getData(), root, s.getModelParams());
-        s.getQueue().addFirst(run);
-        return taskId;
     }
 
     private Map<String, Object> nv(String name, String value, String type) {

@@ -127,7 +127,7 @@ public class ConnectionRequestService {
         }
     }
 
-    /** 一条重试链（持有当前轮次 Future，确保先发布到 map 再调度、且每轮都可取消） */
+    /** 一条重试链，持有当前轮次 Future 以便 Inform 到达时取消。 */
     private static final class Kick {
         final long chain;
         final AtomicReference<Future<?>> currentFuture = new AtomicReference<>();
@@ -257,7 +257,7 @@ public class ConnectionRequestService {
         return challenges.isEmpty() ? null : challenges.get(0);
     }
 
-    /** 唤醒并带重试（先注册 Kick 到 pendingKicks 再调度，杜绝 0ms 竞态丢踢） */
+    /** 唤醒并带重试（替换链仅在新任务提交成功后生效） */
     public void wakeWithRetry(String sn, String url, String username, String password) {
         kick(sn, url, username, password);
     }
@@ -273,13 +273,21 @@ public class ConnectionRequestService {
             Logs.warn(Logs.Module.CPE_PUSH, "反向连接地址拒绝", "sn", sn, "原因", e.getMessage());
             return KickResult.NO_ROUTE;
         }
+        ensureExecutors();
         Kick next = new Kick(CHAIN_SEQ.incrementAndGet());
-        Kick old = pendingKicks.put(sn, next);
-        if (old != null) {
-            old.cancel();
-        }
-        return scheduleKick(sn, target, username, password, 0, 0, next)
-                ? KickResult.ACCEPTED : KickResult.BUSY;
+        Kick accepted = pendingKicks.compute(sn, (key, old) -> {
+            try {
+                next.currentFuture.set(wakeExecutor.submit(() -> runKickRound(sn, target, username, password, 0, next)));
+            } catch (RejectedExecutionException e) {
+                Logs.warn(Logs.Module.CPE_PUSH, "反向唤醒执行器已满或停止，保留已有唤醒链", "sn", sn, "代次", next.chain);
+                return old;
+            }
+            if (old != null) {
+                old.cancel();
+            }
+            return next;
+        });
+        return accepted == next ? KickResult.ACCEPTED : KickResult.BUSY;
     }
 
     /** 设备已主动上线 Inform，立刻终止挂起的反向唤醒重试链，避免短会话结束后仍被旧定时器误踢 */
@@ -293,49 +301,42 @@ public class ConnectionRequestService {
         }
     }
 
-    private boolean scheduleKick(String sn, PinnedCrTransport.Target target, String username, String password,
+    private void scheduleKick(String sn, PinnedCrTransport.Target target, String username, String password,
                               int round, long delayMs, Kick kick) {
-        ensureExecutors();
-        Runnable runHttp = () -> runKickRound(sn, target, username, password, round, kick);
-        Future<?> future;
-        try {
-        if (delayMs <= 0) {
-            future = wakeExecutor.submit(runHttp);
-        } else {
-            future = retryPool.schedule(() -> {
-                if (pendingKicks.get(sn) != kick) {
-                    return;
-                }
-                try {
-                    Future<?> execFuture = wakeExecutor.submit(runHttp);
-                    kick.currentFuture.set(execFuture);
-                    if (pendingKicks.get(sn) != kick) {
-                        execFuture.cancel(false);
+        pendingKicks.computeIfPresent(sn, (key, current) -> {
+            if (current != kick) {
+                return current;
+            }
+            try {
+                kick.currentFuture.set(retryPool.schedule(() -> pendingKicks.computeIfPresent(sn, (k, live) -> {
+                    if (live != kick) {
+                        return live;
                     }
-                } catch (RejectedExecutionException e) {
-                    pendingKicks.remove(sn, kick);
-                    Logs.warn(Logs.Module.CPE_PUSH, "延迟反向唤醒提交繁忙", "sn", sn, "代次", kick.chain);
-                }
-            }, delayMs, TimeUnit.MILLISECONDS);
-        }
-        kick.currentFuture.set(future);
-        if (pendingKicks.get(sn) != kick) {
-            future.cancel(false);
-        }
-        return true;
-        } catch (RejectedExecutionException e) {
-            pendingKicks.remove(sn, kick);
-            Logs.warn(Logs.Module.CPE_PUSH, "反向唤醒提交繁忙", "sn", sn, "代次", kick.chain);
-            return false;
-        }
+                    try {
+                        kick.currentFuture.set(wakeExecutor.submit(
+                                () -> runKickRound(sn, target, username, password, round, kick)));
+                        return kick;
+                    } catch (RejectedExecutionException e) {
+                        Logs.warn(Logs.Module.CPE_PUSH, "延迟反向唤醒执行器已满或停止", "sn", sn, "代次", kick.chain);
+                        return null;
+                    }
+                }), delayMs, TimeUnit.MILLISECONDS));
+                return kick;
+            } catch (RejectedExecutionException e) {
+                Logs.warn(Logs.Module.CPE_PUSH, "反向唤醒定时器已停止", "sn", sn, "代次", kick.chain);
+                return null;
+            }
+        });
     }
 
     private void runKickRound(String sn, PinnedCrTransport.Target target, String username, String password, int round, Kick kick) {
-        if (pendingKicks.get(sn) != kick) {
+        // submit 可能立即启动新线程；等同一 SN 的发布/替换完成后才允许这轮出网。
+        if (pendingKicks.computeIfPresent(sn, (key, current) -> current) != kick) {
             return;
         }
         try {
-            if (registry.bySn(sn) != null) {
+            var session = registry.bySn(sn);
+            if (session != null && session.canAcceptTasks(props.getSessionTimeoutSeconds() * 1000L, props.getMaxRpcCount())) {
                 Logs.info(Logs.Module.CPE_PUSH, "设备已有活会话，停止反向连接", "sn", sn, "已踢", round + 1);
                 pendingKicks.remove(sn, kick);
                 return;

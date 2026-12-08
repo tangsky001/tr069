@@ -65,7 +65,7 @@ class CwmpOnRpcRunningMismatchTest {
         }
 
         @Override
-        public void rpcIdle(String sn, long taskId) {
+        public void rpcIdle(CwmpSession s, long taskId) {
         }
 
         @Override

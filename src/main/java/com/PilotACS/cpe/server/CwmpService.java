@@ -42,7 +42,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -248,7 +247,7 @@ public class CwmpService {
                     }
                 } finally {
                     if (cur.getTaskId() > 0) {
-                        lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                        lifecycle.rpcIdle(s, cur.getTaskId());
                         waitRegistry.signalDone(cur.getTaskId());
                     }
                     cur.markCompleted();
@@ -282,14 +281,21 @@ public class CwmpService {
         }
     }
 
+    /** 有界等待，避免单个慢设备阻塞定时巡检。 */
+    private void tryLocked(String sn, long timeoutMs, Runnable action) {
+        try (var lock = registry.tryLockFor(sn, timeoutMs, TimeUnit.MILLISECONDS)) {
+            if (lock != null) {
+                action.run();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     /** per-SN 串行处理锁 */
     private <T> T locked(String sn, Supplier<T> action) {
-        ReentrantLock lock = registry.lockFor(sn);
-        lock.lock();
-        try {
+        try (var lock = registry.lockFor(sn)) {
             return action.get();
-        } finally {
-            lock.unlock();
         }
     }
 
@@ -335,10 +341,7 @@ public class CwmpService {
             case CwmpSession.STATE_INFORMED -> onInformed(s, msg, allowPiggybackWait, ipFallback);
             default -> onRpcRunning(s, msg, allowPiggybackWait, ipFallback);
         };
-        if (reply == AWAIT_PIGGYBACK) {
-            return AWAIT_PIGGYBACK;
-        }
-        if (reply.httpStatus() == 200 && !s.isEnded()) {
+        if (reply == AWAIT_PIGGYBACK || (reply.httpStatus() == 200 && !s.isEnded())) {
             lifecycle.renew(s);
         }
         return reply;
@@ -347,16 +350,12 @@ public class CwmpService {
     /** 嵌套处理另一 SN 的新 Inform（tryLock 防死锁） */
     private Reply newInformNestedSafe(String currentSn, String newSn, SoapMessage msg,
                                       String remoteAddr, String requestAcsUrl) {
-        if (newSn.equals(currentSn) || registry.lockFor(newSn) == registry.lockFor(currentSn)) {
+        if (newSn.equals(currentSn)) {
             return handleNewInform(newSn, msg, remoteAddr, requestAcsUrl);
         }
-        try {
-            if (registry.lockFor(newSn).tryLock(3, TimeUnit.SECONDS)) {
-                try {
-                    return handleNewInform(newSn, msg, remoteAddr, requestAcsUrl);
-                } finally {
-                    registry.lockFor(newSn).unlock();
-                }
+        try (var lock = registry.tryLockFor(newSn, 3, TimeUnit.SECONDS)) {
+            if (lock != null) {
+                return handleNewInform(newSn, msg, remoteAddr, requestAcsUrl);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -875,7 +874,7 @@ public class CwmpService {
                         store.updateTask(cur.getTaskId(), "fail", "0",
                                 "AddObject 响应缺少有效 InstanceNumber(" + inst + ")", null);
                     } finally {
-                        lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                        lifecycle.rpcIdle(s, cur.getTaskId());
                         waitRegistry.signalDone(cur.getTaskId());
                         cur.markCompleted();
                         s.setCurrent(null);
@@ -933,7 +932,7 @@ public class CwmpService {
                             toJson(dlInfo));
                     cur.markCompleted();
                     s.setCurrent(null);
-                    lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                    lifecycle.rpcIdle(s, cur.getTaskId());
                     Logs.info(Logs.Module.CPE_PUSH, "下载任务已受理(Status=1)，等待 TransferComplete",
                             "sn", s.getSn(), "任务", cur.getTaskId());
                 }
@@ -988,7 +987,7 @@ public class CwmpService {
             result.put("readback", "skipped(" + msg.getFaultCode() + ")");
             flushDirtyParamsQuietly(s);
             store.updateTask(cur.getTaskId(), "success", null, null, toJson(result));
-            lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+            lifecycle.rpcIdle(s, cur.getTaskId());
             waitRegistry.signalDone(cur.getTaskId());
             cur.markCompleted();
             s.setCurrent(null);
@@ -1114,7 +1113,7 @@ public class CwmpService {
             }
         } finally {
             if (cur.getTaskId() > 0) {
-                lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                lifecycle.rpcIdle(s, cur.getTaskId());
                 waitRegistry.signalDone(cur.getTaskId());
             }
             cur.markCompleted();
@@ -1510,7 +1509,7 @@ public class CwmpService {
                 if (TaskPlanner.WRITE_TYPES.contains(cur.getType())) {
                     store.updateTask(cur.getTaskId(), "fail", "rpc_limit",
                             "会话 RPC 次数超限(" + props.getMaxRpcCount() + ")，写操作不自动续跑", null);
-                    lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                    lifecycle.rpcIdle(s, cur.getTaskId());
                     waitRegistry.signalDone(cur.getTaskId());
                     cur.markCompleted();
                     s.setCurrent(null);
@@ -1532,7 +1531,7 @@ public class CwmpService {
                     } else {
                         store.updateTask(cur.getTaskId(), "fail", "resume_limit",
                                 "采集任务达到最大续跑上限(" + MAX_COLLECT_RESUMES + ")且未采回有效参数", null);
-                        lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                        lifecycle.rpcIdle(s, cur.getTaskId());
                         waitRegistry.signalDone(cur.getTaskId());
                         cur.markCompleted();
                     }
@@ -1542,7 +1541,7 @@ public class CwmpService {
                 store.markTaskResume(cur.getTaskId(), completedNamesOf(cur));
                 store.updateTask(cur.getTaskId(), "queued", null,
                         "会话 RPC 次数超限(" + props.getMaxRpcCount() + ")，待续跑", null);
-                lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                lifecycle.rpcIdle(s, cur.getTaskId());
                 s.setCurrent(null);
                 delayedResumeKicks.put(s.getSn(), System.currentTimeMillis() + RESUME_KICK_DELAY_MS);
                 return null;
@@ -1557,7 +1556,7 @@ public class CwmpService {
                     s.setCurrent(null);
                     continue;
                 }
-                lifecycle.rpcRunning(s.getSn(), cur.getTaskId());
+                lifecycle.rpcRunning(s, cur.getTaskId());
                 s.setUserTaskExecuted(true);
             }
             RpcRequest req = step.request();
@@ -1790,7 +1789,7 @@ public class CwmpService {
         }
         store.updateTask(cur.getTaskId(), "success", null, null, toJson(result));
         cur.markCompleted();
-        lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+        lifecycle.rpcIdle(s, cur.getTaskId());
         waitRegistry.signalDone(cur.getTaskId());
     }
 
@@ -1875,7 +1874,7 @@ public class CwmpService {
                         store.updateTask(cur.getTaskId(), "fail", "interrupted",
                                 "会话中断(" + reason + ")。写操作类不自动重发——设备可能已实际执行，请确认设备状态后重新下发",
                                 null);
-                        lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                        lifecycle.rpcIdle(s, cur.getTaskId());
                         waitRegistry.signalDone(cur.getTaskId());
                         if (cur.getParams().get(InitProvisionService.PARAM_FLAG) != null) {
                             Object sigObj = cur.getParams().get(InitProvisionService.PARAM_SIG);
@@ -1900,7 +1899,7 @@ public class CwmpService {
                             } else {
                                 store.updateTask(cur.getTaskId(), "fail", "resume_limit",
                                         "采集任务多次中断(" + reason + ")达到续跑上限且未采回有效参数", null);
-                                lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                                lifecycle.rpcIdle(s, cur.getTaskId());
                                 waitRegistry.signalDone(cur.getTaskId());
                             }
                         } else {
@@ -1913,7 +1912,7 @@ public class CwmpService {
                                     || "probe".equals(pendingPurpose));
                             store.markTaskResume(cur.getTaskId(), completedNamesOf(cur), probeGpnInterrupted);
                             store.updateTask(cur.getTaskId(), "queued", null, "会话中断(" + reason + ")，待续跑", null);
-                            lifecycle.rpcIdle(s.getSn(), cur.getTaskId());
+                            lifecycle.rpcIdle(s, cur.getTaskId());
                             delayedResumeKicks.put(s.getSn(), System.currentTimeMillis() + RESUME_KICK_DELAY_MS);
                         }
                     }
@@ -2094,12 +2093,11 @@ public class CwmpService {
                 continue;
             }
             try {
-                locked(s.getSn(), () -> {
+                tryLocked(s.getSn(), 200L, () -> {
                     CwmpSession cur = registry.bySn(s.getSn());
                     if (cur == s && cur.expired(cur.effectiveTimeout(defaultTimeout))) {
                         endSession(cur, "会话空闲超时");
                     }
-                    return null;
                 });
             } catch (Exception e) {
                 Logs.error(Logs.Module.CPE_OFFLINE, "会话超时收尾异常", e, "sn", s.getSn());
@@ -2199,13 +2197,17 @@ public class CwmpService {
         if (s == null) {
             return;
         }
-        locked(sn, () -> {
+        tryLocked(sn, 200L, () -> {
             CwmpSession cur = registry.bySn(sn);
             if (cur == s && cur.expired(cur.effectiveTimeout(props.getSessionTimeoutSeconds() * 1000L))) {
                 endSession(cur, reason);
             }
-            return null;
         });
+    }
+
+    public CwmpSession findTaskSession(String sn) {
+        CwmpSession s = registry.bySn(sn);
+        return s != null && s.canAcceptTasks(props.getSessionTimeoutSeconds() * 1000L, props.getMaxRpcCount()) ? s : null;
     }
 
     public CwmpSession findSessionBySn(String sn) {
@@ -2236,7 +2238,7 @@ public class CwmpService {
     }
 
     /** REST 建任务入队用的 per-SN 锁 */
-    public ReentrantLock lockFor(String sn) {
+    public SessionRegistry.SnLock lockFor(String sn) {
         return registry.lockFor(sn);
     }
 

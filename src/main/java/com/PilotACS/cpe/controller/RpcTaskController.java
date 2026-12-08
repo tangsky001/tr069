@@ -176,9 +176,7 @@ public class RpcTaskController {
             operLogService.log("设备", "取消任务", "sn=" + sn + "，taskId=" + taskId);
             return Result.ok();
         }
-        var lock = cwmpService.lockFor(sn);
-        lock.lock();
-        try {
+        try (var lock = cwmpService.lockFor(sn)) {
             row = store.getTask(taskId);
             if (row == null) {
                 throw new BusinessException(404, "任务不存在");
@@ -195,8 +193,6 @@ public class RpcTaskController {
                 throw new BusinessException("任务状态已变化，无法取消");
             }
             waitRegistry.signalDone(taskId);
-        } finally {
-            lock.unlock();
         }
         operLogService.log("设备", "取消任务", "sn=" + sn + "，taskId=" + taskId);
         return Result.ok();

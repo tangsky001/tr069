@@ -15,8 +15,9 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Component;
 
-import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /** 会话生命周期 Redis 记录（DB1 Hash） */
@@ -24,11 +25,10 @@ import java.util.Map;
 public class RedisSessionLifecycle {
 
     private static final String RPC_IDLE = "IDLE";
-    private static final String RPC_RUNNING = "RUNNING";
 
-    /** CAS 下发 RUNNING（使用 HMSET 兼容 Redis 3.0+，仅会话键存在时生效） */
+    /** CAS 下发 RUNNING（使用 HMSET 兼容 Redis 3.0+，仅匹配会话 ID 时生效） */
     private static final RedisScript<Long> CAS_RUNNING = new DefaultRedisScript<>("""
-            if redis.call('EXISTS', KEYS[1]) == 0 then
+            if redis.call('HGET', KEYS[1], 'sessionId') ~= ARGV[2] then
               return 0
             end
             local st = redis.call('HGET', KEYS[1], 'rpcState')
@@ -40,13 +40,12 @@ public class RedisSessionLifecycle {
             redis.call('HMSET', KEYS[1],
               'rpcState', 'RUNNING', 'currentTaskId', ARGV[1],
               'version', tostring(ver))
-            redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
             return 1
             """, Long.class);
 
-    /** CAS 回到 IDLE（使用 HMSET 兼容 Redis 3.0+，仅会话键存在时生效） */
+    /** CAS 回到 IDLE（使用 HMSET 兼容 Redis 3.0+，仅匹配会话 ID 时生效） */
     private static final RedisScript<Long> CAS_IDLE = new DefaultRedisScript<>("""
-            if redis.call('EXISTS', KEYS[1]) == 0 then
+            if redis.call('HGET', KEYS[1], 'sessionId') ~= ARGV[2] then
               return 0
             end
             local tid = redis.call('HGET', KEYS[1], 'currentTaskId')
@@ -57,7 +56,6 @@ public class RedisSessionLifecycle {
             redis.call('HMSET', KEYS[1],
               'rpcState', 'IDLE', 'currentTaskId', '',
               'version', tostring(ver))
-            redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
             return 1
             """, Long.class);
 
@@ -70,37 +68,48 @@ public class RedisSessionLifecycle {
         this.props = props;
     }
 
-    private Duration ttl() {
-        return Duration.ofSeconds(Math.max(30, props.getSessionTtlSeconds()));
+    private String ttlSeconds(CwmpSession s) {
+        long idleMs = s.effectiveTimeout(props.getSessionTimeoutSeconds() * 1000L);
+        return Long.toString(Math.max(Math.max(30, props.getSessionTtlSeconds()), (idleMs + 999) / 1000));
     }
 
     private String sessionKey(String sn) {
         return CpeRedisKeys.session(sn);
     }
 
-    /** 会话登记 Lua 原子脚本 */
+    /** 会话与 SID 使用同一个 TTL，且只在登记/续期时刷新。 */
     private static final RedisScript<Long> REGISTER = new DefaultRedisScript<>("""
             redis.call('DEL', KEYS[1])
-            for i = 1, #ARGV - 1, 2 do
+            for i = 3, #ARGV, 2 do
               redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
             end
-            redis.call('EXPIRE', KEYS[1], tonumber(ARGV[#ARGV]))
+            redis.call('EXPIRE', KEYS[1], ARGV[1])
+            redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[1])
+            return 1
+            """, Long.class);
+
+    private static final RedisScript<Long> RENEW = new DefaultRedisScript<>("""
+            if redis.call('HGET', KEYS[1], 'sessionId') ~= ARGV[1] then
+              return 0
+            end
+            redis.call('HSET', KEYS[1], 'lastActivity', ARGV[3])
+            redis.call('EXPIRE', KEYS[1], ARGV[2])
+            redis.call('SET', KEYS[2], ARGV[4], 'EX', ARGV[2])
             return 1
             """, Long.class);
 
     /** 新会话登记 */
     public void register(CwmpSession s) {
         try {
-            String key = sessionKey(s.getSn());
             Map<String, String> fields = baseFields(s);
-            java.util.List<String> argv = new java.util.ArrayList<>(fields.size() * 2 + 1);
+            List<String> argv = new ArrayList<>(fields.size() * 2 + 2);
+            argv.add(ttlSeconds(s));
+            argv.add(s.getSn());
             fields.forEach((k, v) -> {
                 argv.add(k);
                 argv.add(v);
             });
-            argv.add(String.valueOf(ttl().toSeconds()));
-            template.execute(REGISTER, java.util.List.of(key), argv.toArray());
-            template.opsForValue().set(CpeRedisKeys.sid(s.getSessionId()), s.getSn(), ttl());
+            template.execute(REGISTER, sessionKeys(s), argv.toArray());
         } catch (Exception e) {
             Logs.warn(Logs.Module.CPE_PUSH, "会话生命周期登记失败（降级内存语义）", "sn", s.getSn(), "原因", e.getMessage());
         }
@@ -109,11 +118,14 @@ public class RedisSessionLifecycle {
     /** 会话续期 */
     public void renew(CwmpSession s) {
         try {
-            Duration d = ttl();
-            template.expire(sessionKey(s.getSn()), d);
-            template.expire(CpeRedisKeys.sid(s.getSessionId()), d);
+            template.execute(RENEW, sessionKeys(s), s.getSessionId(), ttlSeconds(s),
+                    String.valueOf(s.getLastActivity()), s.getSn());
         } catch (Exception e) {
         }
+    }
+
+    private List<String> sessionKeys(CwmpSession s) {
+        return List.of(sessionKey(s.getSn()), CpeRedisKeys.sid(s.getSessionId()));
     }
 
     /** 会话收尾后移除 */
@@ -135,11 +147,12 @@ public class RedisSessionLifecycle {
     }
 
     /** RPC 下发置 RUNNING */
-    public boolean rpcRunning(String sn, long taskId) {
+    public boolean rpcRunning(CwmpSession s, long taskId) {
+        String sn = s.getSn();
         try {
             Long ok = template.execute(CAS_RUNNING,
-                    java.util.List.of(sessionKey(sn)),
-                    String.valueOf(taskId), String.valueOf(ttl().toSeconds()));
+                    List.of(sessionKey(sn)),
+                    String.valueOf(taskId), s.getSessionId());
             if (ok == null || ok != 1L) {
                 Logs.debug(Logs.Module.CPE_PUSH, "rpcState CAS 拒绝（已在跑其他任务）", "sn", sn, "任务", taskId);
                 return false;
@@ -152,11 +165,12 @@ public class RedisSessionLifecycle {
     }
 
     /** RPC 收口置 IDLE */
-    public void rpcIdle(String sn, long taskId) {
+    public void rpcIdle(CwmpSession s, long taskId) {
+        String sn = s.getSn();
         try {
             template.execute(CAS_IDLE,
-                    java.util.List.of(sessionKey(sn)),
-                    taskId > 0 ? String.valueOf(taskId) : "", String.valueOf(ttl().toSeconds()));
+                    List.of(sessionKey(sn)),
+                    taskId > 0 ? String.valueOf(taskId) : "", s.getSessionId());
         } catch (Exception e) {
             Logs.warn(Logs.Module.CPE_PUSH, "rpcState 写 IDLE 失败（降级内存语义）", "sn", sn, "原因", e.getMessage());
         }

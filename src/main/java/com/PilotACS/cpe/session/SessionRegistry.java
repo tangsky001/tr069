@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -24,10 +25,7 @@ public class SessionRegistry {
 
     private final Map<String, CwmpSession> bySn = new ConcurrentHashMap<>();
     private final Map<String, CwmpSession> bySessionId = new ConcurrentHashMap<>();
-    private static final int LOCK_STRIPES = 1024;
-    private static final int LOCK_STRIPE_MASK = LOCK_STRIPES - 1;
-    private final ReentrantLock[] lockStripes = java.util.stream.IntStream.range(0, LOCK_STRIPES)
-            .mapToObj(i -> new ReentrantLock()).toArray(ReentrantLock[]::new);
+    private final Map<String, LockEntry> processingLocks = new ConcurrentHashMap<>();
     private final ReentrantLock createLock = new ReentrantLock();
     private final AtomicLong fallbackHits = new AtomicLong();
     private final AtomicLong ambiguousFallbacks = new AtomicLong();
@@ -100,12 +98,57 @@ public class SessionRegistry {
         return bySn;
     }
 
-    /** per-SN 处理锁 */
-    public ReentrantLock lockFor(String sn) {
-        String key = sn == null ? "?" : sn;
-        int h = key.hashCode();
-        h ^= (h >>> 16);
-        return lockStripes[h & LOCK_STRIPE_MASK];
+    private static final class LockEntry {
+        private final ReentrantLock lock = new ReentrantLock();
+        private int users;
+    }
+
+    /** 包含持有者和等待者的引用，最后一个使用者离开后才能替换锁。 */
+    public final class SnLock implements AutoCloseable {
+        private final String sn;
+        private final LockEntry entry;
+
+        private SnLock(String sn, LockEntry entry) {
+            this.sn = sn;
+            this.entry = entry;
+        }
+
+        @Override
+        public void close() {
+            entry.lock.unlock();
+            release(sn);
+        }
+    }
+
+    public SnLock lockFor(String sn) {
+        LockEntry entry = retain(sn);
+        entry.lock.lock();
+        return new SnLock(sn, entry);
+    }
+
+    public SnLock tryLockFor(String sn, long timeout, TimeUnit unit) throws InterruptedException {
+        LockEntry entry = retain(sn);
+        boolean acquired = false;
+        try {
+            acquired = entry.lock.tryLock(timeout, unit);
+            return acquired ? new SnLock(sn, entry) : null;
+        } finally {
+            if (!acquired) {
+                release(sn);
+            }
+        }
+    }
+
+    private LockEntry retain(String sn) {
+        return processingLocks.compute(sn, (key, entry) -> {
+            LockEntry used = entry == null ? new LockEntry() : entry;
+            used.users++;
+            return used;
+        });
+    }
+
+    private void release(String sn) {
+        processingLocks.compute(sn, (key, entry) -> --entry.users == 0 ? null : entry);
     }
 
     /** 活会话执行中的任务 id 集合 */
