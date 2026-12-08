@@ -1946,6 +1946,7 @@ public class IntentDeliveryService {
         boolean allowReadOnlyPonSchema = probeConnVlan == null;
         LinkConfigRef linkCfg = hasWritableConnVlan ? null
                 : findLinkConfigRef(data, cdPrefix, allScanCds, allowReadOnlyPonSchema);
+        logVlanTarget(sn, data, cdPrefix, linkCfg, hasWritableConnVlan ? probeConnVlan : null);
 
         // 判断是否为多 WANConnectionDevice 拓扑：链路层 LinkConfig（电信/联通 E8-C）或华为 X_HW_*；移动 CMCC 连接层固定单 WANConnectionDevice.1
         boolean multiCdTopology = (linkCfg != null && isCdTableWritable(data, cdPrefix))
@@ -2404,6 +2405,7 @@ public class IntentDeliveryService {
         boolean hasWritableConnVlan = connVlanLeaf != null && (connVlanParam == null || connVlanParam.writable());
         LinkConfigRef linkCfg = hasWritableConnVlan ? null
                 : findLinkConfigRef(data, cdPrefix, allScanCds, connVlanLeaf == null);
+        logVlanTarget(sn, data, cdPrefix, linkCfg, hasWritableConnVlan ? connVlanLeaf : null);
 
         Map<String, TypedVal> linkValues = new LinkedHashMap<>();
         Map<String, TypedVal> values = new LinkedHashMap<>();
@@ -2890,6 +2892,21 @@ public class IntentDeliveryService {
             }
         }
         return preferUplinkLinkObjects(data, cdBaseNoDot, names);
+    }
+
+    /** 记录 WAN VLAN 写入位置（连接层叶子或选中的链路层对象）及判定依据，便于现场按日志定位 VLAN 不生效问题 */
+    private static void logVlanTarget(String sn, DeviceData data, String cdPrefix, LinkConfigRef linkCfg, String connVlanLeaf) {
+        int idx = cdPrefix.indexOf("WANConnectionDevice.");
+        String access = idx < 0 ? null
+                : data.value(cdPrefix.substring(0, idx) + "WANCommonInterfaceConfig.WANAccessType");
+        if (linkCfg != null) {
+            Logs.info(Logs.Module.CPE_PUSH, "WAN VLAN 写入链路层 sn={} 上行类型={} 对象={} VLAN叶子={} 模式叶子={} 模式值={} 启用叶子={} 优先级叶子={} 样本={}",
+                    sn, access, linkCfg.objName.isEmpty() ? "(直挂CD)" : linkCfg.objName, linkCfg.vlanLeaf,
+                    linkCfg.modeLeaf, linkCfg.taggedMode, linkCfg.enableLeaf, linkCfg.prioLeaf, linkCfg.refLinkBase);
+        } else {
+            Logs.info(Logs.Module.CPE_PUSH, "WAN VLAN 写入连接层 sn={} 上行类型={} VLAN叶子={}", sn, access,
+                    connVlanLeaf == null ? "(未找到可写 VLAN 叶子)" : connVlanLeaf);
+        }
     }
 
     /** 按 WANDevice 实际上行类型（WANAccessType）把对应链路对象排到最前：GPON 光猫写 *GPONLinkConfig，
@@ -5985,10 +6002,15 @@ public class IntentDeliveryService {
             params.put("readback", false);
             Map<String, Object> r = runTask(sn, "SetParameterValues", "", params, "locate");
             boolean ok = r != null && Boolean.TRUE.equals(r.get("ok"));
+            String fault = ok ? "" : (r == null ? "无结果" : String.valueOf(r.getOrDefault("fault", "")));
+            String name = item.get("name");
+            Logs.info(Logs.Module.CPE_PUSH, "逐条定位试写 sn={} 参数={} 值={} 类型={} 结果={}", sn, name,
+                    isSecretLeaf(name) ? "******"
+                            : com.PilotACS.cpe.service.BusinessSnapshotService.sanitizeSipUri(item.get("value")),
+                    item.get("type"), ok ? "接受" : "拒绝(" + fault + ")");
             if (ok) {
                 return new WriteAttempt(true, false, "");
             }
-            String fault = r == null ? "无结果" : String.valueOf(r.getOrDefault("fault", ""));
             boolean paramReject = SPV_REJECT.matcher(fault).find();
             return new WriteAttempt(false, paramReject, fault);
         } catch (IllegalArgumentException e) {
