@@ -19,6 +19,8 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
+import io.netty.handler.codec.http.HttpContent;
+import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpResponseStatus;
@@ -39,6 +41,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /** CWMP 报文处理器（IO 线程零阻塞方法/认证预检 + AUTO_READ 背压 + Java 21 虚拟线程并发执行与在飞限流，杜绝 ByteBuf 积压 OOM 与 16 线程饥饿） */
 @Component
@@ -47,6 +50,7 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
 
     private static final AttributeKey<String> ATTR_SESSION_ID = AttributeKey.valueOf("cwmp.sessionId");
     private static final AttributeKey<Boolean> ATTR_IN_FLIGHT = AttributeKey.valueOf("cwmp.inFlight");
+    private static final AttributeKey<String> ATTR_UPLOAD_SESSION_ID = AttributeKey.valueOf("cwmp.uploadSessionId");
     private static final AttributeKey<Boolean> ATTR_CLOSING = AttributeKey.valueOf("cwmp.closing");
     private static final int MAX_IN_FLIGHT_REQUESTS = 1024;
     private static final long GRACEFUL_CLOSE_DELAY_MS = 2000L;
@@ -57,19 +61,54 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
     }
 
     private final ReplyProcessor replyProcessor;
+    private final Consumer<String> sessionToucher;
     private final CpeProperties props;
     private volatile ExecutorService bizExecutor;
     private volatile Semaphore bizPermits;
 
     @org.springframework.beans.factory.annotation.Autowired
     public CwmpNettyHandler(CwmpService cwmpService, CpeProperties props) {
-        this(props, cwmpService::processRequest);
+        this(props, cwmpService::processRequest, cwmpService::touchSession);
     }
 
     CwmpNettyHandler(CpeProperties props, ReplyProcessor replyProcessor) {
+        this(props, replyProcessor, sid -> { });
+    }
+
+    CwmpNettyHandler(CpeProperties props, ReplyProcessor replyProcessor, Consumer<String> sessionToucher) {
         this.replyProcessor = replyProcessor;
+        this.sessionToucher = sessionToucher;
         this.props = props;
         initExecutor();
+    }
+
+    /**
+     * 装在 HttpObjectAggregator 之前：聚合器要等整个请求体收齐才交给业务，
+     * 慢链路上设备上传大回包期间会话一直不刷新，会被巡检误判空闲超时。
+     * 这里每收到请求头或请求体分段就刷新所属会话；只做刷新，不改报文。
+     */
+    ChannelInboundHandlerAdapter bodyProgress() {
+        return progressHandler;
+    }
+
+    private final ChannelInboundHandlerAdapter progressHandler = new ProgressHandler();
+
+    @ChannelHandler.Sharable
+    private final class ProgressHandler extends ChannelInboundHandlerAdapter {
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+            if (msg instanceof HttpRequest request) {
+                String sid = cookieSession(request);
+                ctx.channel().attr(ATTR_UPLOAD_SESSION_ID).set(sid != null ? sid : ctx.channel().attr(ATTR_SESSION_ID).get());
+            }
+            if (msg instanceof HttpRequest || msg instanceof HttpContent) {
+                String sid = ctx.channel().attr(ATTR_UPLOAD_SESSION_ID).get();
+                if (sid != null) {
+                    sessionToucher.accept(sid);
+                }
+            }
+            super.channelRead(ctx, msg);
+        }
     }
 
     synchronized void initExecutor() {
@@ -462,7 +501,7 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
         return ok;
     }
 
-    private String cookieSession(FullHttpRequest request) {
+    private String cookieSession(HttpRequest request) {
         java.util.List<String> cookies = request.headers().getAll(HttpHeaderNames.COOKIE);
         if (cookies == null || cookies.isEmpty()) {
             return null;

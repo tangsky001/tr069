@@ -71,6 +71,7 @@ public class CwmpNettyServer implements SmartLifecycle {
                                 .addLast("idle", new IdleStateHandler(0, 0, idleSeconds))
                                 .addLast("codec", new HttpServerCodec())
                                 .addLast("expectContinue", new HttpServerExpectContinueHandler())
+                                .addLast("progress", handler.bodyProgress())
                                 .addLast("aggregator", new HttpObjectAggregator(safeMaxBody))
                                 .addLast("cwmp", handler);
                     }

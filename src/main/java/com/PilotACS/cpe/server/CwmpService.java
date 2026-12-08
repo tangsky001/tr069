@@ -2191,6 +2191,14 @@ public class CwmpService {
         return url == null ? null : String.valueOf(url);
     }
 
+    /** 设备仍在上传请求体（慢链路上的大 GPN/GPV 回包）时刷新会话活跃时间，避免上传途中被判空闲超时 */
+    public void touchSession(String sessionId) {
+        CwmpSession s = registry.bySessionId(sessionId);
+        if (s != null && !s.isEnded()) {
+            s.touch();
+        }
+    }
+
     /** Redis 会话 TTL 过期回调入口 */
     public void endSessionBySn(String sn, String reason) {
         CwmpSession s = registry.bySn(sn);
