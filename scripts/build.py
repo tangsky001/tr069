@@ -41,7 +41,7 @@ if __name__ == "__main__":
             shutil.rmtree(static_dir)
         run(["npm", "run", "build:prod"], ROOT / "web", "web-build.log")
     elif skip_web and not (static_dir / "index.html").exists():
-        print(f"FAIL --skip-web 但前端构建产物缺失: {static_dir / 'index.html'}")
+        print(f"FAIL --skip-web 但前端构建产物缺失: {static_dir / 'index.html'}；前端产物不随源码入库，请先运行一次 python scripts/build.py（需 Node.js）")
         sys.exit(1)
     mvn_cmd = ["mvn", "clean", "package"]
     if skip_tests:

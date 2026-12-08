@@ -48,5 +48,6 @@ src/main/resources/application-dev.yml
 tools/
 
 #############
-## 例外：建表脚本与前端构建产物随分支入库，保证仅跑 mvn package 也有匹配的完整静态资源
+## 前端构建产物由 web/ 生成（python scripts/build.py），不随源码入库
 #############
+src/main/resources/static/
