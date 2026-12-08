@@ -24,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -125,7 +126,7 @@ public class IntentDeliveryService {
             "VLANEnabled", "VLANEnable"
     };
 
-    private record LinkConfigRef(String objName, String refLinkBase, String vlanLeaf,
+    record LinkConfigRef(String objName, String refLinkBase, String vlanLeaf,
                                  String modeLeaf, String enableLeaf, String prioLeaf,
                                  String taggedMode) {
     }
@@ -2888,7 +2889,28 @@ public class IntentDeliveryService {
                 names.add(obj);
             }
         }
-        return new ArrayList<>(names);
+        return preferUplinkLinkObjects(data, cdBaseNoDot, names);
+    }
+
+    /** 按 WANDevice 实际上行类型（WANAccessType）把对应链路对象排到最前：GPON 光猫写 *GPONLinkConfig，
+     *  不写对 PON 上行不生效的 WANEthernetLinkConfig；对象名大小写因厂商而异（Gpon/GPON），按小写比对，其余保持原顺序 */
+    private static List<String> preferUplinkLinkObjects(DeviceData data, String cdPath, Collection<String> names) {
+        List<String> ordered = new ArrayList<>(names);
+        int idx = cdPath.indexOf("WANConnectionDevice.");
+        String access = idx < 0 ? null
+                : data.value(cdPath.substring(0, idx) + "WANCommonInterfaceConfig.WANAccessType");
+        if (access == null || access.isBlank()) {
+            return ordered;
+        }
+        String a = access.trim().toLowerCase(Locale.ROOT);
+        String suffix = a.contains("gpon") ? "gponlinkconfig"
+                : a.contains("epon") ? "eponlinkconfig"
+                : a.contains("pon") ? "ponlinkconfig"
+                : a.contains("ethernet") ? "ethernetlinkconfig" : null;
+        if (suffix != null) {
+            ordered.sort(Comparator.comparingInt(n -> n.toLowerCase(Locale.ROOT).endsWith(suffix) ? 0 : 1));
+        }
+        return ordered;
     }
 
     /** 读取指定 WANConnectionDevice.{cd} 下链路层对象（*LinkConfig / *VlanConfig）或直挂 CD 叶子（如联通 X_CU_VLAN）的 VLAN 值 */
@@ -2955,7 +2977,7 @@ public class IntentDeliveryService {
      *  1) 优先可写 PON/Ethernet LinkConfig，其次直挂 WANConnectionDevice.{cd}. 的可写 VLAN 叶子（如联通 ITIBIA X_CU_VLAN）；
      *  2) 若无连接层 VLAN 且全树仅存只读 PON/Ethernet LinkConfig 或直挂只读 CD VLAN（如锁定 CD1），二轮优先取之作为新建 CD 模板，绝不被闲置可写 WANDSLLinkConfig 抢占；
      *  3) 仅当无任何 PON/Ethernet/直挂 CD VLAN 时，三轮才兜底可写 WANDSLLinkConfig。 */
-    private static LinkConfigRef findLinkConfigRef(DeviceData data, String cdPrefix,
+    static LinkConfigRef findLinkConfigRef(DeviceData data, String cdPrefix,
                                                    List<Integer> cdInstances,
                                                    boolean allowReadOnlyPonSchema) {
         LinkConfigRef writablePon = scanLinkConfigRef(data, cdPrefix, cdInstances, true, false);
@@ -2975,10 +2997,11 @@ public class IntentDeliveryService {
                                                    List<Integer> cdInstances,
                                                    boolean requireWritable, boolean dslOnly) {
         LinkConfigRef fallback = null;
-        Set<String> allObjNames = new LinkedHashSet<>(List.of(LINK_CONFIG_OBJECTS));
+        Set<String> scanned = new LinkedHashSet<>(List.of(LINK_CONFIG_OBJECTS));
         for (Integer cd : cdInstances) {
-            allObjNames.addAll(collectLinkConfigObjectNames(data, cdPrefix + cd));
+            scanned.addAll(collectLinkConfigObjectNames(data, cdPrefix + cd));
         }
+        Set<String> allObjNames = new LinkedHashSet<>(preferUplinkLinkObjects(data, cdPrefix, scanned));
         if (!dslOnly) {
             // 空串代表直挂在 WANConnectionDevice.{cd}. 下的 VLAN 叶子（放在所有 *LinkConfig / *VlanConfig 子对象之后）
             allObjNames.add("");
