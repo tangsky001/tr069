@@ -49,8 +49,11 @@ public class RedisTaskQueue {
     /** 单轮并行派发虚拟线程并发上限（既支撑 500 光猫波次唤醒，又控制 DB/Redis 峰值连接数） */
     private static final int MAX_DRAIN_CONCURRENCY = 64;
 
-    /** 单条消息最大重试次数 */
+    /** 单条消息最大异常重试次数 */
     private static final int MAX_RETRY = 3;
+
+    /** 单条消息连续遇到 BUSY 的最大回队次数（防止队列内无限 500ms 空转，超限后留库等设备下次 Inform 装载） */
+    private static final int MAX_BUSY_RETRY = 6;
 
     /** 启动回收时最多搬运条数（防止异常数据导致死循环） */
     private static final int MAX_RECOVER = 10000;
@@ -58,6 +61,13 @@ public class RedisTaskQueue {
     /** 处理中队列：消费时先转移到这里，确认后删除 */
     public static final String PROCESSING_QUEUE = CpeRedisKeys.TASK_QUEUE + ":processing";
     public static final String PROCESSING_SINCE = PROCESSING_QUEUE + ":since";
+    private static final DefaultRedisScript<Long> ENQUEUE_BOUNDED = new DefaultRedisScript<>("""
+            if redis.call('LLEN', KEYS[1]) >= tonumber(ARGV[1]) then
+              return 0
+            end
+            redis.call('LPUSH', KEYS[1], ARGV[2])
+            return 1
+            """, Long.class);
     private static final DefaultRedisScript<Long> ACK = new DefaultRedisScript<>("""
             local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
             redis.call('HDEL', KEYS[2], ARGV[1])
@@ -82,6 +92,7 @@ public class RedisTaskQueue {
     private volatile boolean stopped = false;
     private final AtomicBoolean draining = new AtomicBoolean(false);
     private final AtomicBoolean drainRequested = new AtomicBoolean(false);
+    private final Object drainMonitor = new Object();
     private final AtomicInteger consecutiveFailures = new AtomicInteger();
     private final AtomicLong lastResetAtMs = new AtomicLong();
     private final Semaphore dispatchPermits = new Semaphore(MAX_DRAIN_CONCURRENCY);
@@ -122,17 +133,19 @@ public class RedisTaskQueue {
         KickResult dispatch(String sn, long taskId);
     }
 
-    /** 任务入队；入队后即时异步触发消费，消除定时轮询空等延迟；Redis 故障或队列已满返回 false（调用方降级直接唤醒） */
+    /** 任务入队；Lua 原子校验容量并入队后即时异步触发消费，Redis 故障或队列已满返回 false（调用方降级直接唤醒） */
     public boolean enqueue(String sn, long taskId) {
         try {
             int cap = Math.max(100, props.getTaskQueueMaxSize());
-            Long len = template.opsForList().size(CpeRedisKeys.TASK_QUEUE);
-            if (len != null && len >= cap) {
+            Long accepted = template.execute(ENQUEUE_BOUNDED,
+                    List.of(CpeRedisKeys.TASK_QUEUE),
+                    String.valueOf(cap),
+                    toMessage(sn, taskId, 0, 0));
+            if (accepted == null || accepted == 0L) {
                 Logs.warn(Logs.Module.CPE_PUSH, "任务派发队列已满（降级直接唤醒）", "sn", sn, "任务", taskId,
-                        "队列长度", len, "上限", cap);
+                        "上限", cap);
                 return false;
             }
-            template.opsForList().leftPush(CpeRedisKeys.TASK_QUEUE, toMessage(sn, taskId, 0));
             consecutiveFailures.set(0);
             signalDrain();
             return true;
@@ -161,13 +174,27 @@ public class RedisTaskQueue {
         signalDrain();
     }
 
-    /** 同步消费直至当前波次排空（供测试与需要显式等待完成的场景使用） */
+    /** 同步消费直至当前波次排空（若后台虚拟线程正在消费则等待其完成，确保返回时本轮已彻底排空） */
     void drainSync() {
         if (stopped) {
             return;
         }
         drainRequested.set(true);
         if (draining.compareAndSet(false, true)) {
+            drainLoop();
+            return;
+        }
+        synchronized (drainMonitor) {
+            while (!stopped && draining.get()) {
+                try {
+                    drainMonitor.wait(50);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+        if (!stopped && drainRequested.get() && draining.compareAndSet(false, true)) {
             drainLoop();
         }
     }
@@ -180,6 +207,9 @@ public class RedisTaskQueue {
                 }
             } finally {
                 draining.set(false);
+                synchronized (drainMonitor) {
+                    drainMonitor.notifyAll();
+                }
             }
             if (!stopped && drainRequested.get() && draining.compareAndSet(false, true)) {
                 continue;
@@ -281,12 +311,14 @@ public class RedisTaskQueue {
         String sn;
         long taskId;
         int retry;
+        int busy;
         try {
             Map<?, ?> m = JSON.readValue(msg, Map.class);
             Object rawSn = m.get("sn");
             sn = rawSn == null ? null : String.valueOf(rawSn);
             taskId = m.get("taskId") instanceof Number n ? n.longValue() : 0;
             retry = m.get("retry") instanceof Number r ? r.intValue() : 0;
+            busy = m.get("busy") instanceof Number b ? b.intValue() : 0;
         } catch (Exception e) {
             Logs.warn(Logs.Module.CPE_PUSH, "派发消息格式错误，已丢弃", "消息", msg, "原因", e.getMessage());
             ack(msg);
@@ -300,8 +332,15 @@ public class RedisTaskQueue {
         try {
             KickResult result = handler.dispatch(sn, taskId);
             if (result == KickResult.BUSY) {
-                requeue(msg, msg);
-                Logs.warn(Logs.Module.CPE_PUSH, "反向唤醒忙碌，通知回队", "累计BUSY", busyCount.incrementAndGet());
+                if (busy + 1 > MAX_BUSY_RETRY) {
+                    ack(msg);
+                    Logs.warn(Logs.Module.CPE_PUSH, "反向唤醒持续忙碌达到上限，停止回队（任务保留在库中等设备下次 Inform 装载）",
+                            "sn", sn, "任务", taskId, "忙碌次数", busy + 1);
+                    return DispatchOutcome.BUSY;
+                }
+                requeue(msg, toMessage(sn, taskId, retry, busy + 1));
+                Logs.warn(Logs.Module.CPE_PUSH, "反向唤醒忙碌，通知回队",
+                        "sn", sn, "任务", taskId, "第几次忙碌", busy + 1, "累计BUSY", busyCount.incrementAndGet());
                 return DispatchOutcome.BUSY;
             }
             ack(msg);
@@ -314,7 +353,7 @@ public class RedisTaskQueue {
                 return DispatchOutcome.OK;
             }
             try {
-                requeue(msg, toMessage(sn, taskId, retry + 1));
+                requeue(msg, toMessage(sn, taskId, retry + 1, busy));
                 Logs.warn(Logs.Module.CPE_PUSH, "派发失败，稍后重试", "sn", sn, "任务", taskId,
                         "第几次重试", retry + 1,
                         "异常", e.getClass().getSimpleName(), "原因", e.getMessage());
@@ -431,11 +470,14 @@ public class RedisTaskQueue {
         return false;
     }
 
-    private String toMessage(String sn, long taskId, int retry) throws Exception {
+    private String toMessage(String sn, long taskId, int retry, int busy) throws Exception {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("sn", sn);
         m.put("taskId", taskId);
         m.put("retry", retry);
+        if (busy > 0) {
+            m.put("busy", busy);
+        }
         m.put("ts", System.currentTimeMillis());
         return JSON.writeValueAsString(m);
     }

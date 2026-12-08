@@ -375,26 +375,9 @@ public class IntentDeliveryService {
                     boolean notExist = fault.contains("9005");
                     boolean firmwareRejectDelete = Pattern.compile("\\b900[1238]\\b").matcher(fault).find();
                     if (ok) {
-                        data.removeSubtree(realPath);
-                        data.tombstones().clear();
-                        liveData.removeSubtree(realPath);
-                        liveData.tombstones().clear();
+                        persistDeletedSubtree(sn, data, liveData, realPath);
                     } else if (notExist) {
-                        data.removeSubtree(realPath);
-                        liveData.removeSubtree(realPath);
-                        if (!data.tombstones().isEmpty()) {
-                            try {
-                                store.saveDeviceParams(sn, data.all(), Set.of(), false, data.tombstones());
-                                CwmpSession live = cwmpService.findSessionBySn(sn);
-                                if (live != null && !live.isEnded()) {
-                                    live.getData().removeSubtree(realPath);
-                                    live.getData().tombstones().clear();
-                                    live.getData().dirtyPaths().removeIf(p -> p.startsWith(realPath));
-                                }
-                            } catch (Exception ignore) {
-                            }
-                            data.tombstones().clear();
-                        }
+                        persistDeletedSubtree(sn, data, liveData, realPath);
                         detail.add(row("跳过: " + desc, realPath, "skip", fault));
                         continue;
                     } else if (optionalDelete || (cleanupDelete && firmwareRejectDelete)) {
@@ -733,28 +716,62 @@ public class IntentDeliveryService {
                     || !"success".equals(task.get("status"))) {
                 return new WanPreflight(false, Set.of(), generation);
             }
-            Set<String> verified = new LinkedHashSet<>();
-            for (String key : returned.keySet()) {
-                if (!key.endsWith(".ConnectionType") || returned.get(key).isBlank()) {
-                    continue;
-                }
-                String base = key.substring(0, key.length() - ".ConnectionType".length());
-                boolean serviceObserved = returned.entrySet().stream().anyMatch(e ->
-                        e.getKey().startsWith(base + ".") && e.getKey().toLowerCase(Locale.ROOT).endsWith("servicelist")
-                                && !e.getValue().isBlank());
-                boolean extIpSatisfied = returned.containsKey(base + ".ExternalIPAddress")
-                        || (discoveredLeaves != null && !discoveredLeaves.contains(base + ".ExternalIPAddress"));
-                if (serviceObserved && extIpSatisfied) {
-                    verified.add(base);
-                }
-            }
             boolean complete = completeRead(gpn) && completeRead(task) && !returned.isEmpty()
                     && wanInventoryComplete(discoveredLeaves, returned.keySet());
+            String crHost = extractConnectionRequestHost(sn, root, data);
+            Set<String> verified = collectVerifiedWanInstances(
+                    returned, discoveredLeaves, liveData, data, crHost, complete);
             return new WanPreflight(complete, verified, generation);
         } catch (Exception e) {
             Logs.warn(Logs.Module.CPE_PUSH, "WAN 预检读取异常 sn={}: {}", sn, e.getMessage());
             return new WanPreflight(false, Set.of(), generation);
         }
+    }
+
+    static Set<String> collectVerifiedWanInstances(Map<String, String> returned,
+                                                   Set<String> discoveredLeaves,
+                                                   DeviceData liveData,
+                                                   DeviceData mergedData,
+                                                   String crHost,
+                                                   boolean complete) {
+        Set<String> verified = new LinkedHashSet<>();
+        if (returned == null || returned.isEmpty()) {
+            return verified;
+        }
+        Set<String> observedBases = new LinkedHashSet<>();
+        for (String key : returned.keySet()) {
+            Matcher m = WAN_INSTANCE.matcher(key);
+            if (m.find()) {
+                observedBases.add(m.group(1));
+            }
+        }
+        for (String base : observedBases) {
+            boolean extIpSatisfied = returned.containsKey(base + ".ExternalIPAddress")
+                    || (discoveredLeaves != null && !discoveredLeaves.contains(base + ".ExternalIPAddress"));
+            if (!extIpSatisfied) {
+                continue;
+            }
+            String connType = returned.get(base + ".ConnectionType");
+            boolean serviceObserved = returned.entrySet().stream().anyMatch(e ->
+                    e.getKey().startsWith(base + ".")
+                            && e.getKey().toLowerCase(Locale.ROOT).endsWith("servicelist")
+                            && !e.getValue().isBlank());
+            if (connType != null && !connType.isBlank() && serviceObserved) {
+                verified.add(base);
+                continue;
+            }
+            if (complete && liveData != null
+                    && !isTr069Connection(liveData, base, crHost)
+                    && (mergedData == null || !isTr069Connection(mergedData, base, crHost))) {
+                String cdBaseNoDot = base.replaceFirst("\\.WAN(?:IP|PPP)Connection\\.\\d+$", "");
+                String connVlan = normalizeVlanVal(findConnVlanValue(liveData, base));
+                String effectiveVlan = connVlan != null ? connVlan : readLinkConfigVlan(liveData, cdBaseNoDot);
+                if (isEmptyOrphanWan(liveData, base, effectiveVlan)) {
+                    verified.add(base);
+                }
+            }
+        }
+        return verified;
     }
 
     /**
@@ -992,27 +1009,76 @@ public class IntentDeliveryService {
         }
     }
 
+    /** 删除对象成功或确认 9005 不存在后，把子树删除墓碑同步落盘到 SQLite 并清理当前活跃会话缓存，避免下次加载复活 */
+    private void persistDeletedSubtree(String sn, DeviceData data, DeviceData liveData, String realPath) {
+        if (realPath == null || realPath.isBlank()) {
+            return;
+        }
+        String prefix = normalizeObjectPath(realPath);
+        if (data != null) {
+            data.removeSubtree(prefix);
+        }
+        if (liveData != null) {
+            liveData.removeSubtree(prefix);
+            liveData.tombstones().clear();
+        }
+        Set<String> tombstones = new LinkedHashSet<>();
+        if (data != null && !data.tombstones().isEmpty()) {
+            tombstones.addAll(data.tombstones());
+            data.tombstones().clear();
+        } else {
+            tombstones.add(prefix);
+        }
+        try {
+            if (store != null && data != null) {
+                store.saveDeviceParams(sn, data.all(), Set.of(), false, tombstones);
+            }
+            if (cwmpService != null) {
+                CwmpSession live = cwmpService.findSessionBySn(sn);
+                if (live != null && !live.isEnded()) {
+                    live.getData().removeSubtree(prefix);
+                    live.getData().tombstones().clear();
+                    live.getData().dirtyPaths().removeIf(p -> p.startsWith(prefix));
+                }
+            }
+        } catch (Exception e) {
+            Logs.warn(Logs.Module.CPE_PUSH, "删除对象后同步清理本地参数树失败 sn={} path={}: {}",
+                    sn, prefix, e.getMessage());
+        }
+    }
+
+    private static String normalizeObjectPath(String path) {
+        return path.endsWith(".") ? path : path + ".";
+    }
+
     /** 新建 WAN 后后续 SPV 失败时尽力回滚删除空壳 WAN 实例，避免泄漏孤儿连接占满光猫 WAN 上限 */
     private void rollbackCreatedWan(String sn, String createdConnPath, String createdCdPath,
                                     List<Map<String, String>> detail, String username) {
+        WanContext ctx = wanContext.get();
         if (createdConnPath != null) {
             try {
                 Map<String, Object> rb = runTask(sn, "DeleteObject", createdConnPath, Map.of(), username);
                 boolean rbOk = rb != null && Boolean.TRUE.equals(rb.get("ok"));
+                if (rbOk && ctx != null) {
+                    persistDeletedSubtree(sn, ctx.merged(), ctx.live(), createdConnPath);
+                }
                 detail.add(row("失败回滚", createdConnPath, rbOk ? "ok" : "skip",
                         rbOk ? "已清理失败残留的新建 WAN 实例" : "回滚清理未成功: " + (rb == null ? "" : rb.get("fault"))));
             } catch (Exception e) {
-                Logs.debug(Logs.Module.CPE_PUSH, "回滚清理新建 WAN 实例异常 sn={} path={}: {}", sn, createdConnPath, e.getMessage());
+                Logs.warn(Logs.Module.CPE_PUSH, "回滚清理新建 WAN 实例异常 sn={} path={}: {}", sn, createdConnPath, e.getMessage());
             }
         }
         if (createdCdPath != null) {
             try {
                 Map<String, Object> rb = runTask(sn, "DeleteObject", createdCdPath, Map.of(), username);
                 boolean rbOk = rb != null && Boolean.TRUE.equals(rb.get("ok"));
+                if (rbOk && ctx != null) {
+                    persistDeletedSubtree(sn, ctx.merged(), ctx.live(), createdCdPath);
+                }
                 detail.add(row("失败回滚", createdCdPath, rbOk ? "ok" : "skip",
                         rbOk ? "已清理失败残留的新建 WANConnectionDevice" : "回滚清理未成功: " + (rb == null ? "" : rb.get("fault"))));
             } catch (Exception e) {
-                Logs.debug(Logs.Module.CPE_PUSH, "回滚清理新建 WANConnectionDevice 异常 sn={} path={}: {}", sn, createdCdPath, e.getMessage());
+                Logs.warn(Logs.Module.CPE_PUSH, "回滚清理新建 WANConnectionDevice 异常 sn={} path={}: {}", sn, createdCdPath, e.getMessage());
             }
         }
     }
@@ -1643,6 +1709,17 @@ public class IntentDeliveryService {
     private static final Pattern WAN_INSTANCE = Pattern.compile(
             "^(.*\\.WAN(?:IP|PPP)Connection\\.\\d+)(?:\\.|$)");
 
+    static boolean isAllowedCreatedTarget(String type, String target, Set<String> created) {
+        if (target == null || created == null || created.isEmpty()) {
+            return false;
+        }
+        if ("DeleteObject".equals(type)) {
+            String normalized = normalizeObjectPath(target);
+            return created.stream().anyMatch(normalized::equals);
+        }
+        return created.stream().anyMatch(target::startsWith);
+    }
+
     private static boolean wanPath(String path) {
         return path.contains(".WANDevice.") || path.contains(".WANConnectionDevice.")
                 || path.startsWith("Device.IP.Interface.") || path.startsWith("Device.PPP.Interface.");
@@ -1711,7 +1788,7 @@ public class IntentDeliveryService {
             if ("AddObject".equals(type)) {
                 continue;
             }
-            if (!"DeleteObject".equals(type) && context.created().stream().anyMatch(target::startsWith)) {
+            if (isAllowedCreatedTarget(type, target, context.created())) {
                 continue;
             }
             Matcher instance = WAN_INSTANCE.matcher(target);

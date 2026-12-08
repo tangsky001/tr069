@@ -1,6 +1,7 @@
 package com.PilotACS.cpe.service;
 
 import com.PilotACS.cpe.util.BatchSnUtils;
+import com.PilotACS.common.exception.BusinessException;
 import com.PilotACS.common.log.Logs;
 import com.PilotACS.common.security.LoginUser;
 import com.PilotACS.common.security.UserContext;
@@ -254,7 +255,7 @@ public class DispatchService {
         String encryption = str(wifi.get("encryption"));
         Boolean enabled = wifi.get("enabled") == null ? null : Boolean.parseBoolean(str(wifi.get("enabled")));
         String band = str(wifi.get("band"));
-        Integer instance = wifi.get("instance") == null ? null : Integer.parseInt(str(wifi.get("instance")));
+        Integer instance = parseWifiInstance(wifi.get("instance"));
 
         List<Map<String, Object>> out = new ArrayList<>();
         if (BusinessPaths.isTr181(root)) {
@@ -531,6 +532,32 @@ public class DispatchService {
     @SuppressWarnings("unchecked")
     private Map<String, Object> castMap(Object o) {
         return o instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
+    }
+
+    public static Integer parseWifiInstance(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof Number n) {
+            int v = n.intValue();
+            if (v <= 0) {
+                throw new BusinessException(400, "WiFi 实例编号必须为正整数: " + raw);
+            }
+            return v;
+        }
+        String text = String.valueOf(raw).trim();
+        if (text.isEmpty() || "auto".equalsIgnoreCase(text)) {
+            return null;
+        }
+        try {
+            int v = Integer.parseInt(text);
+            if (v <= 0) {
+                throw new BusinessException(400, "WiFi 实例编号必须为正整数: " + raw);
+            }
+            return v;
+        } catch (NumberFormatException e) {
+            throw new BusinessException(400, "WiFi 实例编号无效: " + raw);
+        }
     }
 
     private String str(Object o) {

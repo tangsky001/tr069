@@ -1,13 +1,16 @@
 package com.PilotACS.cpe.server;
 
+import com.PilotACS.common.exception.BusinessException;
 import com.PilotACS.cpe.config.CpeProperties;
 import com.PilotACS.cpe.rpc.TaskPlanner;
 import com.PilotACS.cpe.service.BusinessSnapshotService;
+import com.PilotACS.cpe.service.DispatchService;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CwmpAuditRegressionTest {
@@ -56,5 +59,21 @@ class CwmpAuditRegressionTest {
         assertFalse(BusinessSnapshotService.isSafeWanLinkOrVlanObject("VoIPLinkConfig"));
         assertFalse(BusinessSnapshotService.isSafeWanLinkOrVlanObject("LANPortVlanConfig"));
         assertFalse(BusinessSnapshotService.isSafeWanLinkOrVlanObject("WANEthernetLinkConfig.1"));
+    }
+
+    @Test
+    void parseWifiInstanceAcceptsAutoAndRejectsInvalidWith400() {
+        assertNull(DispatchService.parseWifiInstance(null));
+        assertNull(DispatchService.parseWifiInstance(""));
+        assertNull(DispatchService.parseWifiInstance("auto"));
+        assertNull(DispatchService.parseWifiInstance(" AUTO "));
+        assertEquals(2, DispatchService.parseWifiInstance("2"));
+        assertEquals(5, DispatchService.parseWifiInstance(5));
+        BusinessException badText = assertThrows(BusinessException.class,
+                () -> DispatchService.parseWifiInstance("invalid"));
+        assertEquals(400, badText.getCode());
+        BusinessException nonPositive = assertThrows(BusinessException.class,
+                () -> DispatchService.parseWifiInstance("0"));
+        assertEquals(400, nonPositive.getCode());
     }
 }

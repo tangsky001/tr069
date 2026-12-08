@@ -2179,6 +2179,10 @@ public class CwmpService {
             if (deleted > 0) {
                 Logs.debug(Logs.Module.CPE, "已清理过期系统内部任务", "条数", deleted);
             }
+            int expired = store.failExpiredQueuedTasks(CpeStore.TASK_PAYLOAD_TTL_MS);
+            if (expired > 0) {
+                Logs.info(Logs.Module.CPE, "已过期清理超期排队任务", "条数", expired);
+            }
         } catch (Exception e) {
             Logs.warn(Logs.Module.CPE, "清理过期系统任务异常", "原因", e.getMessage());
         }

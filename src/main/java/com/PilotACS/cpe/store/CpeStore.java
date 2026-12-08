@@ -47,6 +47,7 @@ public class CpeStore {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String TASK_PAYLOAD_PREFIX = "acs:cpe:task:payload:";
     private static final Duration TASK_PAYLOAD_TTL = Duration.ofHours(72);
+    public static final long TASK_PAYLOAD_TTL_MS = TASK_PAYLOAD_TTL.toMillis();
     /** 任务执行载荷丢失/过期哨兵（避免回退 "{}" 导致空 SPV 被误判 success） */
     public static final String PAYLOAD_MISSING = "__MISSING_PAYLOAD__";
 
@@ -1183,7 +1184,9 @@ public class CpeStore {
         taskPayloadCache.put(id, safe);
         try {
             cpeRedisTemplate.opsForValue().set(TASK_PAYLOAD_PREFIX + id, safe, TASK_PAYLOAD_TTL);
-        } catch (Exception ignore) {
+        } catch (Exception e) {
+            Logs.error(Logs.Module.CPE, "任务载荷写入 Redis 失败（当前仅保留进程内缓存，进程重启后任务将丢失载荷）", e,
+                    "任务", id);
         }
     }
 
@@ -1637,7 +1640,7 @@ public class CpeStore {
         long cutoff = System.currentTimeMillis() - olderThanMs;
         List<Long> ids = jdbcTemplate.queryForList("""
                 SELECT id FROM cpe_task
-                WHERE created_by IN ('system-biz-refresh', 'system-isp-detect', 'system-init', 'wan-preflight', 'verify', 'locate')
+                WHERE created_by IN ('system-biz-refresh', 'system-isp-detect', 'system-init', 'wan-preflight', 'lan-preflight', 'verify', 'locate')
                   AND status IN ('success', 'fail')
                   AND COALESCE(finished_at, created_at) < ?
                 ORDER BY id ASC
@@ -1648,6 +1651,39 @@ public class CpeStore {
         }
         String placeholders = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
         return jdbcTemplate.update("DELETE FROM cpe_task WHERE id IN (" + placeholders + ")", ids.toArray());
+    }
+
+    /** 清理超过载荷 TTL（默认 72 小时）仍停留在 queued 的陈旧排队任务，与 Redis 载荷过期时间对齐 */
+    public int failExpiredQueuedTasks(long olderThanMs) {
+        long now = System.currentTimeMillis();
+        long cutoff = now - olderThanMs;
+        List<Long> ids = jdbcTemplate.queryForList("""
+                SELECT id FROM cpe_task
+                WHERE status = 'queued' AND created_at < ?
+                ORDER BY id ASC
+                LIMIT 1000
+                """, Long.class, cutoff);
+        if (ids.isEmpty()) {
+            return 0;
+        }
+        String placeholders = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
+        Object[] args = new Object[ids.size() + 1];
+        args[0] = now;
+        for (int i = 0; i < ids.size(); i++) {
+            args[i + 1] = ids.get(i);
+        }
+        int updated = jdbcTemplate.update("""
+                UPDATE cpe_task
+                SET status = 'fail', fault_code = 'expired',
+                    fault_string = '任务排队超过载荷有效期（72小时）未执行，已自动过期',
+                    finished_at = ?
+                WHERE status = 'queued' AND id IN (""" + placeholders + ")", args);
+        for (Long id : ids) {
+            if (id != null && id > 0) {
+                evictTaskPayload(id);
+            }
+        }
+        return updated;
     }
 
     /** 卡死任务按类型分流收口（写类任务判失败时同步清理 Redis/内存执行载荷） */

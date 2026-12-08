@@ -143,4 +143,19 @@ class RedisTaskQueueConcurrencyTest {
             queue.shutdown();
         }
     }
+
+    @Test
+    void busyRequeueStopsAfterMaxBusyLimitInsteadOfInfiniteLoop() {
+        StubRedisTemplate template = new StubRedisTemplate();
+        template.queue.add("{\"sn\":\"SN-BUSY-CAP\",\"taskId\":2,\"retry\":0,\"busy\":6}");
+
+        RedisTaskQueue queue = new RedisTaskQueue(template, new CpeProperties(), (sn, taskId) -> KickResult.BUSY);
+        try {
+            queue.drainSync();
+            assertEquals(1, template.scriptExecutions.get(), "超过 BUSY 上限应 ACK 停止回队，而非无限回队");
+            assertTrue(template.queue.isEmpty(), "超过 BUSY 上限后队列应清空，留库等设备下次 Inform 装载");
+        } finally {
+            queue.shutdown();
+        }
+    }
 }
