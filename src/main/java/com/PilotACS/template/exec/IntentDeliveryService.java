@@ -4520,12 +4520,20 @@ public class IntentDeliveryService {
                 "SIP.RegistrarServerPort", "RegistrarServerPort");
 
         String proxy = text(fields, "proxy");
-        if (proxy == null || proxy.isBlank()) {
+        // 模板未单配代理时按注册服务器补写 ProxyServer，只作软校验：部分固件（如 Raisecom MSG2100E）接受写入但恒回读空串，
+        // 注册实际走 RegistrarServer/OutboundProxy，不能因这个派生值回读不一致判整包失败
+        boolean proxyDerived = proxy == null || proxy.isBlank();
+        if (proxyDerived) {
             proxy = registrar;
         }
         if (proxy != null && !proxy.isBlank()) {
-            putValue(values, data, base, null, detail, "代理服务器", proxy,
-                    "SIP.ProxyServer", "ProxyServer");
+            if (proxyDerived) {
+                putOptionalSoftValue(values, data, base, null, "代理服务器", proxy,
+                        "SIP.ProxyServer", "ProxyServer");
+            } else {
+                putValue(values, data, base, null, detail, "代理服务器", proxy,
+                        "SIP.ProxyServer", "ProxyServer");
+            }
         }
         putNumber(values, data, base, detail, "代理服务器端口", fields, "proxy_port",
                 "SIP.ProxyServerPort", "ProxyServerPort");
@@ -4622,8 +4630,13 @@ public class IntentDeliveryService {
                     putNumber(values, data, profileBase, detail, "注册服务器端口", fields, "registrar_port",
                             "SIP.RegistrarServerPort", "RegistrarServerPort");
                     if (proxy != null && !proxy.isBlank()) {
-                        putOptionalValue(values, data, profileBase, null, "代理服务器", proxy,
-                                "SIP.ProxyServer", "ProxyServer");
+                        if (proxyDerived) {
+                            putOptionalSoftValue(values, data, profileBase, null, "代理服务器", proxy,
+                                    "SIP.ProxyServer", "ProxyServer");
+                        } else {
+                            putOptionalValue(values, data, profileBase, null, "代理服务器", proxy,
+                                    "SIP.ProxyServer", "ProxyServer");
+                        }
                     }
                     putNumber(values, data, profileBase, detail, "代理服务器端口", fields, "proxy_port",
                             "SIP.ProxyServerPort", "ProxyServerPort");
