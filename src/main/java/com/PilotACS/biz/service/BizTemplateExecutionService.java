@@ -49,8 +49,6 @@ import java.util.concurrent.locks.ReentrantLock;
 @RequiredArgsConstructor
 public class BizTemplateExecutionService {
 
-    private static final int MIN_DELIVERY_CONCURRENCY = 128;
-    private static final int MAX_DELIVERY_CONCURRENCY = 512;
     private static final int MAX_PENDING_TASKS = 2048;
 
     private static final Set<String> WAN_SENSITIVE_WILDCARD_KEYS = Set.of(
@@ -103,8 +101,8 @@ public class BizTemplateExecutionService {
         if (executor != null && !executor.isShutdown()) {
             return;
         }
-        int configured = cpeProps == null ? MIN_DELIVERY_CONCURRENCY : cpeProps.getDeliveryThreads();
-        int concurrency = Math.min(MAX_DELIVERY_CONCURRENCY, Math.max(MIN_DELIVERY_CONCURRENCY, configured));
+        int concurrency = com.PilotACS.cpe.config.CpeProperties.resolveDeliveryConcurrency(
+                cpeProps, "BizTemplateExecutionService");
         concurrencyPermits = new Semaphore(concurrency);
         executor = Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("biz-template-exec-", 1).factory());

@@ -2796,29 +2796,6 @@ public class IntentDeliveryService {
         return null;
     }
 
-    /** 判断 WANConnectionDevice 直接子对象名是否为安全的 WAN 链路/VLAN 配置对象（严格排除组播/IPTV/IGMP/语音/WiFi/LAN口/统计对象） */
-    private static boolean isSafeWanLinkOrVlanObject(String objName) {
-        if (objName == null || objName.isBlank() || objName.contains(".")) {
-            return false;
-        }
-        String objLow = objName.toLowerCase(Locale.ROOT);
-        if (!objLow.endsWith("linkconfig") && !objLow.endsWith("vlanconfig")) {
-            return false;
-        }
-        if (objLow.replace("vlan", "").contains("lan")) {
-            return false;
-        }
-        for (String forbid : new String[]{
-                "multicast", "mcast", "iptv", "igmp", "voip", "voice", "sip",
-                "wifi", "wlan", "ssid", "stats", "untag", "group", "policy",
-                "rule", "map", "port", "bridge", "switch"}) {
-            if (objLow.contains(forbid)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     /** 枚举指定 WANConnectionDevice.{cd} 下所有链路层 *LinkConfig / *VlanConfig 对象名（优先静态表，追加实树动态发现） */
     private static List<String> collectLinkConfigObjectNames(DeviceData data, String cdBaseNoDot) {
         Set<String> names = new LinkedHashSet<>(List.of(LINK_CONFIG_OBJECTS));
@@ -2830,7 +2807,7 @@ public class IntentDeliveryService {
                 continue;
             }
             String obj = rel.substring(0, dot);
-            if (isSafeWanLinkOrVlanObject(obj)) {
+            if (com.PilotACS.cpe.service.BusinessSnapshotService.isSafeWanLinkOrVlanObject(obj)) {
                 names.add(obj);
             }
         }
@@ -5392,18 +5369,7 @@ public class IntentDeliveryService {
     }
 
     private static String normalizeValueForType(String value, String xsdType) {
-        if (value == null) {
-            return null;
-        }
-        if ("xsd:boolean".equalsIgnoreCase(xsdType)) {
-            if ("true".equalsIgnoreCase(value) || "1".equals(value)) {
-                return "1";
-            }
-            if ("false".equalsIgnoreCase(value) || "0".equals(value)) {
-                return "0";
-            }
-        }
-        return value;
+        return com.PilotACS.cpe.rpc.TaskPlanner.normalizeValueForType(value, xsdType);
     }
 
     /** 严格探测候选叶子路径（必须存在于当前或参考实例中，不盲目兜底 candidates[0]） */

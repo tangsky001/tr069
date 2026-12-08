@@ -6,6 +6,7 @@
 
 package com.PilotACS.cpe.config;
 
+import com.PilotACS.common.log.Logs;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
@@ -33,11 +34,42 @@ public class CpeProperties {
     /** 空队列捎带等待（毫秒） */
     private int piggybackWaitMs = 1500;
 
+    public static final int DEFAULT_DELIVERY_THREADS = 128;
+    public static final int DEFAULT_CR_THREADS = 128;
+    public static final int MIN_CONCURRENCY = 1;
+    public static final int MAX_DELIVERY_CONCURRENCY = 512;
+    public static final int MAX_WAKE_CONCURRENCY = 512;
+
+    /** 解析下发并发数：默认 128，允许按主机承受能力下调至 1 或上调至 512，越界时告警并按边界生效 */
+    public static int resolveDeliveryConcurrency(CpeProperties props, String component) {
+        int configured = props == null ? DEFAULT_DELIVERY_THREADS : props.getDeliveryThreads();
+        return clampConcurrency(configured, MIN_CONCURRENCY, MAX_DELIVERY_CONCURRENCY,
+                "acs.cpe.delivery-threads", component);
+    }
+
+    /** 解析反向唤醒并发数：默认 128，允许按主机承受能力下调至 1 或上调至 512，越界时告警并按边界生效 */
+    public static int resolveCrConcurrency(CpeProperties props, String component) {
+        int configured = props == null ? DEFAULT_CR_THREADS : props.getCrThreads();
+        return clampConcurrency(configured, MIN_CONCURRENCY, MAX_WAKE_CONCURRENCY,
+                "acs.cpe.cr-threads", component);
+    }
+
+    private static int clampConcurrency(int configured, int min, int max, String key, String component) {
+        int effective = Math.min(max, Math.max(min, configured));
+        if (configured != effective) {
+            Logs.warn(Logs.Module.CPE, "并发配置越界，已按边界生效",
+                    "配置项", key, "模块", component,
+                    "配置值", configured, "生效值", effective,
+                    "允许范围", min + "~" + max);
+        }
+        return effective;
+    }
+
     /** 最大并发下发台数（业务模板/工单共用） */
-    private int deliveryThreads = 128;
+    private int deliveryThreads = DEFAULT_DELIVERY_THREADS;
 
     /** 反向连接（CR）唤醒最大并发数 */
-    private int crThreads = 128;
+    private int crThreads = DEFAULT_CR_THREADS;
 
     /** 单会话最大 RPC 往返数 */
     private int maxRpcCount = 255;

@@ -523,11 +523,11 @@ public class TaskPlanner {
         return explicitType == null || explicitType.isBlank() ? "string" : explicitType;
     }
 
-    private String normalizeValueForType(String val, String type) {
+    public static String normalizeValueForType(String val, String type) {
         if (val == null || type == null) {
-            return val == null ? "" : val;
+            return val;
         }
-        String t = type.toLowerCase();
+        String t = type.trim().toLowerCase(java.util.Locale.ROOT);
         if (t.endsWith("boolean")) {
             String v = val.trim();
             if ("true".equalsIgnoreCase(v) || "1".equals(v)) {

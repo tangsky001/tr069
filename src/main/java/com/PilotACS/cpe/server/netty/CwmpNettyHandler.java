@@ -48,7 +48,7 @@ public class CwmpNettyHandler extends SimpleChannelInboundHandler<FullHttpReques
     private static final AttributeKey<String> ATTR_SESSION_ID = AttributeKey.valueOf("cwmp.sessionId");
     private static final AttributeKey<Boolean> ATTR_IN_FLIGHT = AttributeKey.valueOf("cwmp.inFlight");
     private static final AttributeKey<Boolean> ATTR_CLOSING = AttributeKey.valueOf("cwmp.closing");
-    private static final int MAX_IN_FLIGHT_REQUESTS = 512;
+    private static final int MAX_IN_FLIGHT_REQUESTS = 1024;
     private static final long GRACEFUL_CLOSE_DELAY_MS = 2000L;
 
     @FunctionalInterface

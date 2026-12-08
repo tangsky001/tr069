@@ -88,7 +88,7 @@ class RedisTaskQueueConcurrencyTest {
         });
 
         try {
-            queue.drain();
+            queue.drainSync();
             assertEquals(120, handled.get());
             assertTrue(maxInFlight.get() >= 8, "应并发派发而非单线程串行，实际最大并发=" + maxInFlight.get());
             assertTrue(maxInFlight.get() <= 64, "并发不应超过 64 信号量上限，实际最大并发=" + maxInFlight.get());
@@ -104,9 +104,42 @@ class RedisTaskQueueConcurrencyTest {
 
         RedisTaskQueue queue = new RedisTaskQueue(template, new CpeProperties(), (sn, taskId) -> KickResult.BUSY);
         try {
-            queue.drain();
+            queue.drainSync();
             assertEquals(1, template.scriptExecutions.get(), "BUSY 时应触发一次 REQUEUE 脚本");
         } finally {
+            queue.shutdown();
+        }
+    }
+
+    @Test
+    void scheduledDrainReturnsImmediatelyWithoutBlockingSchedulerThread() throws Exception {
+        StubRedisTemplate template = new StubRedisTemplate();
+        template.queue.add("{\"sn\":\"SN-ASYNC-1\",\"taskId\":9,\"retry\":0}");
+        java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+
+        RedisTaskQueue queue = new RedisTaskQueue(template, new CpeProperties(), (sn, taskId) -> {
+            started.countDown();
+            try {
+                release.await(2, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                done.countDown();
+            }
+            return KickResult.ACCEPTED;
+        });
+        try {
+            long t0 = System.nanoTime();
+            queue.drain();
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            assertTrue(elapsedMs < 200, "@Scheduled drain 必须立即异步返回，实际阻塞毫秒=" + elapsedMs);
+            assertTrue(started.await(2, java.util.concurrent.TimeUnit.SECONDS), "后台虚拟线程应开始消费");
+            release.countDown();
+            assertTrue(done.await(2, java.util.concurrent.TimeUnit.SECONDS), "后台虚拟线程应完成消费");
+        } finally {
+            release.countDown();
             queue.shutdown();
         }
     }

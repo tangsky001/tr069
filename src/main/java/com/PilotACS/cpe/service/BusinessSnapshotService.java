@@ -408,7 +408,8 @@ public class BusinessSnapshotService {
         return null;
     }
 
-    private static boolean isSafeWanLinkOrVlanObject(String objName) {
+    /** 判断 WANConnectionDevice 直接子对象名是否为安全的 WAN 链路/VLAN 配置对象（严格排除组播/IPTV/IGMP/语音/WiFi/LAN口/统计对象） */
+    public static boolean isSafeWanLinkOrVlanObject(String objName) {
         if (objName == null || objName.isBlank() || objName.contains(".")) {
             return false;
         }

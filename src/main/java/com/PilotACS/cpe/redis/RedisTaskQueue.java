@@ -155,9 +155,14 @@ public class RedisTaskQueue {
         }
     }
 
-    /** 派发兜底线程：每 500ms 兜底消费（处理启动回收、失败重试或外部写入），队列空即返回 */
+    /** 派发兜底线程：每 500ms 异步触发单飞虚拟线程消费，不阻塞 Spring @Scheduled 公共线程池 */
     @Scheduled(fixedDelay = 500)
     public void drain() {
+        signalDrain();
+    }
+
+    /** 同步消费直至当前波次排空（供测试与需要显式等待完成的场景使用） */
+    void drainSync() {
         if (stopped) {
             return;
         }
@@ -304,13 +309,15 @@ public class RedisTaskQueue {
             if (retry + 1 > MAX_RETRY) {
                 ack(msg);
                 Logs.warn(Logs.Module.CPE_PUSH, "派发重试次数用尽，任务保留在库中等设备下次 Inform 装载",
-                        "sn", sn, "任务", taskId, "重试", retry, "原因", e.getMessage());
+                        "sn", sn, "任务", taskId, "重试", retry,
+                        "异常", e.getClass().getSimpleName(), "原因", e.getMessage());
                 return DispatchOutcome.OK;
             }
             try {
                 requeue(msg, toMessage(sn, taskId, retry + 1));
                 Logs.warn(Logs.Module.CPE_PUSH, "派发失败，稍后重试", "sn", sn, "任务", taskId,
-                        "第几次重试", retry + 1, "原因", e.getMessage());
+                        "第几次重试", retry + 1,
+                        "异常", e.getClass().getSimpleName(), "原因", e.getMessage());
             } catch (Exception se) {
                 Logs.warn(Logs.Module.CPE_PUSH, "派发重试消息序列化失败", "sn", sn, "任务", taskId,
                         "原因", se.getMessage());
