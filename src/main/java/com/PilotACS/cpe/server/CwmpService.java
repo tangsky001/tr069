@@ -420,7 +420,14 @@ public class CwmpService {
         if (carried != null) {
             mergeCarriedFlush(s.getData(), carried);
         }
+        // ParameterKey 由 ACS 的 SPV/AddObject/DeleteObject 写入 task-<id>，恢复出厂后设备清空为 ""：
+        // 上次已知非空、本次上报为空 → 设备被本地复位，不能按 URL 回声处理
+        boolean parameterKeyCleared = false;
         for (CpeParam p : msg.getParams()) {
+            if (p.path() != null && p.path().endsWith("ManagementServer.ParameterKey")) {
+                String prior = s.getData().value(p.path());
+                parameterKeyCleared = prior != null && !prior.isBlank() && (p.value() == null || p.value().isBlank());
+            }
             s.getData().putInform(p);
         }
         String root = BusinessPaths.detectRoot(s.getData(), props.getDefaultRootNode());
@@ -465,7 +472,7 @@ public class CwmpService {
             boolean pendingReset = initProvisionService.isPendingFactoryReset(s.getSn());
             String targetUrl = initProvisionService.resolveTargetAcsUrl(s);
             boolean stickyPeriodicOnly = !pendingReset && boot == null && periodic != null;
-            if (!pendingReset && (stickyPeriodicOnly || initProvisionService.isSelfTriggeredBootstrap(
+            if (!pendingReset && !parameterKeyCleared && (stickyPeriodicOnly || initProvisionService.isSelfTriggeredBootstrap(
                     s.getSn(), targetUrl, boot != null, periodic != null, selfReboot))) {
                 Logs.info(Logs.Module.CPE_ONLINE,
                         "检测到初始化下发后触发的 0 BOOTSTRAP 确认，保持已初始化状态（防重复下发循环）",
@@ -481,6 +488,7 @@ public class CwmpService {
                     modelProfileService.clearFullGpnUnsupported(s.getSn());
                     Logs.info(Logs.Module.CPE_ONLINE,
                             pendingReset ? "检测到恢复出厂后的 0 BOOTSTRAP，初始化参数将立即重新下发"
+                                    : parameterKeyCleared ? "检测到 0 BOOTSTRAP 且 ParameterKey 已被清空（设备本地恢复出厂），初始化参数将重新下发"
                                     : "检测到 0 BOOTSTRAP，初始化参数将重新下发",
                             "sn", s.getSn());
                 } catch (Exception e) {
