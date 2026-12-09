@@ -33,10 +33,12 @@ final class WanInventory {
         String scope = requested.getFirst();
         Map<String, Set<String>> freshByTable = new LinkedHashMap<>();
         Set<String> freshConnectionDevices = new LinkedHashSet<>();
+        boolean inScope = false;
         for (String path : returned) {
             if (!path.startsWith(scope)) {
                 continue;
             }
+            inScope = true;
             String relative = path.substring(scope.length());
             int separator = relative.indexOf('.');
             if (separator > 0 && INSTANCE_NUMBER.matcher(relative.substring(0, separator + 1)).matches()) {
@@ -47,6 +49,10 @@ final class WanInventory {
                 String table = scope + match.group(1);
                 freshByTable.computeIfAbsent(table, ignored -> new LinkedHashSet<>()).add(table + match.group(2));
             }
+        }
+        if (!inScope) {
+            // GPV 在请求前缀下没有任何回参，不能证明实例状态，也不能借确认流程把前缀记为完成。
+            return List.of();
         }
         // 整张 IP/PPP 表或整个 WANConnectionDevice 消失时，返回路径中没有新表可供上面的循环发现。
         // 从已有缓存补出候选表，再用同会话 GPN 证明空表后才允许清理。
@@ -74,6 +80,7 @@ final class WanInventory {
                 } else {
                     RpcRequest confirmation = RpcRequest.gpn(table, true, key);
                     confirmation.setExpectedWanInstances(Set.copyOf(fresh));
+                    confirmation.setWanSourceName(scope);
                     confirmations.add(confirmation);
                 }
             }
@@ -82,6 +89,7 @@ final class WanInventory {
             // 已消失的父对象不可再查询其子表，应枚举仍有效的父表确认。
             RpcRequest confirmation = RpcRequest.gpn(scope, true, key);
             confirmation.setExpectedWanInstances(Set.copyOf(freshConnectionDevices));
+            confirmation.setWanSourceName(scope);
             confirmations.add(confirmation);
         }
         return confirmations;
@@ -91,25 +99,38 @@ final class WanInventory {
         return param != null && param.ts() != CpeParam.TS_UNKNOWN && param.value() != null && !param.value().isBlank();
     }
 
-    static void reconcile(DeviceData data, RpcRequest request, List<CpeParam> results) {
+    /** 核对结果：applied 表示两份清单一致并已按实例清理；removed 为本次移除的实例对象路径。 */
+    record Result(boolean applied, String reason, Set<String> enumerated, List<String> removed) {
+    }
+
+    static Result reconcile(DeviceData data, RpcRequest request, List<CpeParam> results) {
         String table = request.getPath();
         Set<String> enumerated = new LinkedHashSet<>();
         for (CpeParam param : results) {
             String path = param.path();
+            if (path == null || path.equals(table)) {
+                // 部分固件在 NextLevel=true 回执中附带被查询对象自身，它不是实例，跳过即可。
+                continue;
+            }
             if (!param.object() || !path.startsWith(table)
-                    || !INSTANCE_NUMBER.matcher(path).region(table.length(), path.length()).matches()
-                    || !enumerated.add(path)) {
-                return;
+                    || !INSTANCE_NUMBER.matcher(path).region(table.length(), path.length()).matches()) {
+                return new Result(false, "枚举含非实例条目 " + path, enumerated, List.of());
+            }
+            if (!enumerated.add(path)) {
+                return new Result(false, "枚举含重复实例 " + path, enumerated, List.of());
             }
         }
         if (!enumerated.equals(request.getExpectedWanInstances())) {
-            return;
+            return new Result(false, "与同会话 GPV 回参实例不一致", enumerated, List.of());
         }
+        List<String> removed = new ArrayList<>();
         for (int id : data.instances(table)) {
             String instance = table + id + ".";
             if (!enumerated.contains(instance)) {
                 data.removeSubtree(instance);
+                removed.add(instance);
             }
         }
+        return new Result(true, null, enumerated, removed);
     }
 }

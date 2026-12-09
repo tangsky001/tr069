@@ -697,7 +697,16 @@ public class CwmpService {
         switch (req.getKind()) {
             case GPN -> {
                 if (WanInventory.PURPOSE.equals(s.getPendingPurpose())) {
-                    WanInventory.reconcile(s.getData(), req, msg.getResults());
+                    WanInventory.Result inventory = WanInventory.reconcile(s.getData(), req, msg.getResults());
+                    if (!inventory.applied()) {
+                        Logs.info(Logs.Module.CPE_PUSH, "WAN 实例清单核对不一致，保留缓存", "sn", s.getSn(),
+                                "任务", cur.getTaskId(), "路径", req.getPath(), "原因", inventory.reason(),
+                                "预期", req.getExpectedWanInstances(), "枚举", inventory.enumerated());
+                    } else if (!inventory.removed().isEmpty()) {
+                        Logs.info(Logs.Module.CPE_PUSH, "WAN 实例清单核对一致，清理失效缓存", "sn", s.getSn(),
+                                "任务", cur.getTaskId(), "路径", req.getPath(), "移除", inventory.removed());
+                    }
+                    markWanSourceCompleted(cur, req);
                     break;
                 }
                 @SuppressWarnings("unchecked")
@@ -810,6 +819,7 @@ public class CwmpService {
                         } else if (completedNames != null && wanConfirmations.isEmpty()) {
                             // WAN 清单仍有同会话确认请求时，不能把原前缀记为完成。
                             // 否则断线续跑会跳过 GPV，确认请求也会随内存会话一起丢失。
+                            // 同源确认全部结束后由 markWanSourceCompleted 补记。
                             completedNames.add(name);
                         }
                     }
@@ -968,6 +978,23 @@ public class CwmpService {
         }
     }
 
+    /** 同一 GPV 前缀派生的 WAN 确认全部结束（一致、不一致或被拒）后，把该前缀登记为断点已完成。 */
+    private static void markWanSourceCompleted(TaskRun cur, RpcRequest req) {
+        String source = req == null ? null : req.getWanSourceName();
+        if (cur == null || cur.getTaskId() <= 0 || source == null || source.isBlank()) {
+            return;
+        }
+        boolean pending = cur.getSteps().stream().anyMatch(step -> WanInventory.PURPOSE.equals(step.purpose())
+                && source.equals(step.request().getWanSourceName()));
+        if (pending) {
+            return;
+        }
+        @SuppressWarnings("unchecked")
+        Set<String> completedNames = (Set<String>) cur.getCollected()
+                .computeIfAbsent("completedNames", k -> new java.util.LinkedHashSet<String>());
+        completedNames.add(source);
+    }
+
     private void onTaskFault(CwmpSession s, TaskRun cur, SoapMessage msg, RpcRequest req) {
         StringBuilder detail = new StringBuilder(msg.getFaultString() == null ? "" : msg.getFaultString());
         if (!msg.getSetFaults().isEmpty()) {
@@ -976,6 +1003,10 @@ public class CwmpService {
         }
         String purpose = s.getPendingPurpose();
         if (WanInventory.PURPOSE.equals(purpose)) {
+            Logs.info(Logs.Module.CPE_PUSH, "WAN 实例清单确认被设备拒绝，保留缓存", "sn", s.getSn(),
+                    "任务", cur.getTaskId(), "路径", req == null ? "" : req.getPath(),
+                    "错误码", msg.getFaultCode(), "详情", detail.toString());
+            markWanSourceCompleted(cur, req);
             return;
         }
         if ("scan".equals(purpose) || "probe".equals(purpose)

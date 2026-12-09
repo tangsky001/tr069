@@ -434,6 +434,121 @@ class CwmpOnRpcRunningMismatchTest {
         assertTrue(fixture.session.getData().has(WAN_TABLE + "3.ConnectionStatus"));
     }
 
+    @Test
+    void businessRefreshMarksWanPrefixCompletedOnlyAfterAllConfirmationsFinish() throws Exception {
+        WanRefreshFixture fixture = taskFixture();
+        TaskRun run = fixture.session.getCurrent();
+        String removed = WAN_SCOPE + "2.WANIPConnection.1.ConnectionStatus";
+        fixture.session.getData().put(new CpeParam(removed, "Connected", "string", false, true, 1L));
+        applyDirect(fixture, gpvBody(1, 2, 30));
+        assertEquals(2, run.getSteps().stream().filter(step -> WanInventory.PURPOSE.equals(step.purpose())).count());
+
+        RpcRequest first = dispatchNext(fixture);
+        applyDirect(fixture, gpnBody(first.getExpectedWanInstances()));
+        assertFalse(completedNames(run).contains(WAN_SCOPE), "仍有同源确认未执行时不得登记完成");
+
+        RpcRequest second = dispatchNext(fixture);
+        assertEquals(WanInventory.PURPOSE, fixture.session.getPendingPurpose());
+        applyDirect(fixture, gpnBody(second.getExpectedWanInstances()));
+        assertEquals(Set.of(WAN_SCOPE), completedNames(run));
+        assertEquals(3, fixture.wanCount());
+        assertFalse(fixture.session.getData().has(removed));
+        assertFalse(fixture.session.getData().has(WAN_TABLE + "3.ConnectionStatus"));
+    }
+
+    @Test
+    void businessRefreshMarksWanPrefixCompletedWhenConfirmationDisagreesOrIsRejected() throws Exception {
+        WanRefreshFixture mismatch = taskFixture();
+        applyDirect(mismatch, gpvBody(1, 2, 30));
+        dispatchNext(mismatch);
+        applyDirect(mismatch, gpnBody(List.of(WAN_TABLE + "1.", WAN_TABLE + "2.")));
+        assertEquals(4, mismatch.wanCount());
+        assertEquals(Set.of(WAN_SCOPE), completedNames(mismatch.session.getCurrent()));
+
+        WanRefreshFixture rejected = taskFixture();
+        applyDirect(rejected, gpvBody(1, 2, 30));
+        dispatchNext(rejected);
+        applyDirect(rejected, FAULT_9005);
+        assertEquals(4, rejected.wanCount());
+        assertEquals(Set.of(WAN_SCOPE), completedNames(rejected.session.getCurrent()));
+    }
+
+    @Test
+    void businessRefreshIgnoresQueriedTableEchoedInEnumeration() {
+        WanRefreshFixture fixture = new WanRefreshFixture();
+        assertEquals(200, fixture.readValues(1, 2, 30).httpStatus());
+        assertEquals(204, fixture.reply(gpnBody(List.of(WAN_TABLE, WAN_TABLE + "1.", WAN_TABLE + "2.",
+                WAN_TABLE + "30."))).httpStatus());
+        assertEquals(3, fixture.wanCount());
+        assertTrue(fixture.store.deletedPaths.contains(WAN_TABLE + "3.ConnectionStatus"));
+        assertTrue(fixture.session.getData().has(WAN_TABLE + "30.ConnectionStatus"));
+    }
+
+    private static final String FAULT_9005 = """
+            <soap:Fault><faultcode>Client</faultcode><faultstring>CWMP fault</faultstring>
+            <detail><cwmp:Fault><FaultCode>9005</FaultCode><FaultString>Invalid parameter name</FaultString>
+            </cwmp:Fault></detail></soap:Fault>
+            """;
+
+    /** 持久化任务（taskId>0）且后面还有其他采集步骤，避免任务在确认后直接收口。 */
+    private static WanRefreshFixture taskFixture() {
+        WanRefreshFixture fixture = new WanRefreshFixture();
+        fixture.session.getCurrent().setTaskId(123L);
+        fixture.session.getCurrent().getSteps().addLast(new TaskRun.RpcStep(
+                RpcRequest.gpv(List.of("InternetGatewayDevice.DeviceInfo."), ""), "collect"));
+        return fixture;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Set<String> completedNames(TaskRun run) {
+        Object raw = run.getCollected().get("completedNames");
+        return raw == null ? Set.of() : (Set<String>) raw;
+    }
+
+    private static RpcRequest dispatchNext(WanRefreshFixture fixture) {
+        TaskRun run = fixture.session.getCurrent();
+        TaskRun.RpcStep step = run.poll();
+        RpcRequest next = step.request();
+        next.setCwmpId("778-" + run.getSentSteps());
+        fixture.session.setPending(next);
+        fixture.session.setPendingPurpose(step.purpose());
+        return next;
+    }
+
+    private static void applyDirect(WanRefreshFixture fixture, String rpc) throws Exception {
+        String xml = """
+                <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cwmp="urn:dslforum-org:cwmp-1-0">
+                <soap:Header><cwmp:ID>%s</cwmp:ID></soap:Header>
+                <soap:Body>%s</soap:Body></soap:Envelope>
+                """.formatted(fixture.session.getPending().getCwmpId(), rpc);
+        var apply = CwmpService.class.getDeclaredMethod("applyResponse", CwmpSession.class,
+                com.PilotACS.cpe.model.SoapMessage.class, boolean.class);
+        apply.setAccessible(true);
+        apply.invoke(fixture.service, fixture.session, com.PilotACS.cpe.soap.SoapParser.parse(xml), true);
+    }
+
+    private static String gpvBody(int... ids) {
+        StringBuilder items = new StringBuilder();
+        for (int id : ids) {
+            String instance = WAN_TABLE + id + ".";
+            items.append("<ParameterValueStruct><Name>" + instance + "ConnectionStatus</Name>"
+                    + "<Value>Connected</Value></ParameterValueStruct>"
+                    + "<ParameterValueStruct><Name>" + instance + "MACAddress</Name>"
+                    + "<Value>24:00:00:00:00:01</Value></ParameterValueStruct>");
+        }
+        return "<cwmp:GetParameterValuesResponse><ParameterList>" + items
+                + "</ParameterList></cwmp:GetParameterValuesResponse>";
+    }
+
+    private static String gpnBody(java.util.Collection<String> objects) {
+        StringBuilder items = new StringBuilder();
+        for (String object : objects) {
+            items.append("<ParameterInfoStruct><Name>" + object + "</Name><Writable>1</Writable></ParameterInfoStruct>");
+        }
+        return "<cwmp:GetParameterNamesResponse><ParameterList>" + items
+                + "</ParameterList></cwmp:GetParameterNamesResponse>";
+    }
+
     private static final String WAN_SCOPE = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.";
     private static final String WAN_TABLE = WAN_SCOPE + "1.WANIPConnection.";
 

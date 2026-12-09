@@ -34,6 +34,8 @@ public class RpcRequest {
     private boolean nextLevel;
     /** 同会话 WAN 全子树回参发现的实例，用于核对后续 GPN 枚举。 */
     private Set<String> expectedWanInstances;
+    /** WAN 实例确认请求来源的 GPV 前缀；同源确认全部结束后才把该前缀记为断点已完成。 */
+    private String wanSourceName;
 
     private List<String> names;
 
