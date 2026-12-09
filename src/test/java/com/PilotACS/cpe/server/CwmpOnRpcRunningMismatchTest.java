@@ -5,8 +5,10 @@ import com.PilotACS.cpe.model.CpeParam;
 import com.PilotACS.cpe.model.DeviceData;
 import com.PilotACS.cpe.model.RpcRequest;
 import com.PilotACS.cpe.model.TaskRun;
+import com.PilotACS.cpe.redis.DeviceInfoCache;
 import com.PilotACS.cpe.redis.RedisSessionLifecycle;
 import com.PilotACS.cpe.rpc.TaskPlanner;
+import com.PilotACS.cpe.service.BusinessSnapshotService;
 import com.PilotACS.cpe.service.ModelProfileService;
 import com.PilotACS.cpe.service.TaskWaitRegistry;
 import com.PilotACS.cpe.session.CwmpSession;
@@ -39,6 +41,24 @@ class CwmpOnRpcRunningMismatchTest {
 
     private static final class RecordingStore extends CpeStore {
         final List<String> updates = new ArrayList<>();
+        final List<String> deletedPaths = new ArrayList<>();
+        String snapshot;
+
+        @Override
+        public String findSnapshot(String sn) {
+            return snapshot;
+        }
+
+        @Override
+        public void saveSnapshot(String sn, String json) {
+            snapshot = json;
+        }
+
+        @Override
+        public void saveDeviceParams(String sn, Map<String, CpeParam> all, Set<String> dirty,
+                                     boolean fullSync, Set<String> tombstones) {
+            deletedPaths.addAll(tombstones);
+        }
 
         RecordingStore() {
             super(null, null, null, null, null, null);
@@ -269,6 +289,142 @@ class CwmpOnRpcRunningMismatchTest {
                 .contains("InternetGatewayDevice.DeviceInfo.SoftwareVersion"));
         assertEquals(Set.of("InternetGatewayDevice.DeviceInfo.SoftwareVersion"), cur.getCollected().get("completedNames"));
         assertEquals(Boolean.TRUE, cur.getCollected().get("partial"));
+    }
+
+    @Test
+    void businessRefreshPrunesOnlyAbsentWanPathsAfterTwoAgreeingReads() {
+        WanRefreshFixture fixture = new WanRefreshFixture();
+        assertEquals(4, fixture.wanCount());
+
+        assertEquals(200, fixture.readValues(1, 2, 30).httpStatus());
+        assertEquals(4, fixture.wanCount(), "GPV 缺项不能直接清理缓存");
+        assertTrue(fixture.store.deletedPaths.isEmpty());
+        RpcRequest confirmation = fixture.session.getPending();
+        assertEquals(RpcRequest.Kind.GPN, confirmation.getKind());
+        assertEquals(WAN_TABLE, confirmation.getPath());
+        assertTrue(confirmation.isNextLevel());
+
+        assertEquals(204, fixture.readInstances(1, 2, 30).httpStatus());
+        assertEquals(3, fixture.wanCount());
+        Map<String, Object> saved = fixture.snapshots.readSnapshot(fixture.store.snapshot);
+        assertNotNull(saved);
+        assertEquals(3, ((List<?>) saved.get("wan")).size());
+        assertFalse(fixture.session.getData().has(WAN_TABLE + "3.ConnectionStatus"));
+        assertTrue(fixture.store.deletedPaths.contains(WAN_TABLE + "3.ConnectionStatus"));
+        assertEquals("24:00:00:00:00:01", fixture.session.getData().value(WAN_TABLE + "2.MACAddress"));
+        assertEquals("24:00:00:00:00:01", fixture.session.getData().value(WAN_TABLE + "30.MACAddress"));
+        assertTrue(fixture.session.getData().has(WAN_TABLE + "1.ConnectionStatus"));
+    }
+
+    @Test
+    void businessRefreshKeepsWanCacheWhenEitherReadOmitsAnInstance() {
+        WanRefreshFixture partialValues = new WanRefreshFixture();
+        assertEquals(200, partialValues.readValues(1, 2, 30).httpStatus());
+        assertEquals(204, partialValues.readInstances(1, 2, 3, 30).httpStatus());
+        assertEquals(4, partialValues.wanCount());
+        assertTrue(partialValues.store.deletedPaths.isEmpty());
+
+        WanRefreshFixture partialNames = new WanRefreshFixture();
+        assertEquals(200, partialNames.readValues(1, 2, 30).httpStatus());
+        assertEquals(204, partialNames.readInstances(1, 2).httpStatus());
+        assertEquals(4, partialNames.wanCount());
+        assertTrue(partialNames.store.deletedPaths.isEmpty());
+    }
+
+    @Test
+    void businessRefreshKeepsWanCacheOnEmptyValuesOrRejectedConfirmation() {
+        WanRefreshFixture empty = new WanRefreshFixture();
+        assertEquals(204, empty.readValues().httpStatus());
+        assertEquals(4, empty.wanCount());
+        assertTrue(empty.store.deletedPaths.isEmpty());
+
+        WanRefreshFixture rejected = new WanRefreshFixture();
+        assertEquals(200, rejected.readValues(1, 2, 30).httpStatus());
+        assertEquals(204, rejected.reply("""
+                <soap:Fault><faultcode>Client</faultcode><faultstring>CWMP fault</faultstring>
+                <detail><cwmp:Fault><FaultCode>9005</FaultCode><FaultString>Invalid parameter name</FaultString>
+                </cwmp:Fault></detail></soap:Fault>
+                """).httpStatus());
+        assertEquals(4, rejected.wanCount());
+        assertTrue(rejected.store.deletedPaths.isEmpty());
+    }
+
+    private static final String WAN_SCOPE = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.";
+    private static final String WAN_TABLE = WAN_SCOPE + "1.WANIPConnection.";
+
+    private static final class WanRefreshFixture {
+        final RecordingStore store = new RecordingStore();
+        final BusinessSnapshotService snapshots = new BusinessSnapshotService();
+        final CwmpService service;
+        final CwmpSession session;
+
+        WanRefreshFixture() {
+            CpeProperties props = new CpeProperties();
+            SessionRegistry registry = new SessionRegistry();
+            DeviceInfoCache infoCache = new DeviceInfoCache(null, props) {
+                @Override
+                public Map<String, Object> get(String sn) {
+                    return Map.of("sn", sn);
+                }
+            };
+            service = new CwmpService(null, null, null, new NoopLifecycle(props), infoCache, null,
+                    new TaskWaitRegistry(registry), null, props, registry, store, null, null,
+                    new TestModelProfileService(), null, snapshots);
+            session = registry.create("SN-WAN-REFRESH").session();
+            session.setState(CwmpSession.STATE_RPC_RUNNING);
+            session.setRemoteAddr("10.0.0.31");
+            session.setModelRow(Map.of("id", 1L));
+            TaskRun run = new TaskRun();
+            run.setType(TaskPlanner.TYPE_GPV);
+            run.getParams().put("bizRefresh", true);
+            session.setCurrent(run);
+            session.setPendingPurpose("collect");
+            RpcRequest inFlight = RpcRequest.gpv(List.of(WAN_SCOPE), "");
+            inFlight.setCwmpId("777");
+            session.setPending(inFlight);
+            for (int id : List.of(1, 2, 3, 30)) {
+                String instance = WAN_TABLE + id + ".";
+                session.getData().put(new CpeParam(instance + "ConnectionStatus", "Connected", "string", false, false, 1L));
+                session.getData().put(new CpeParam(instance + "Name", id == 1 ? "TR069" : "WAN_45_DHCP", "string", false, true, 1L));
+            }
+        }
+
+        int wanCount() {
+            Map<String, Object> snapshot = snapshots.snapshot(Map.of("sn", session.getSn()), session.getData().all(), "success", null);
+            return ((List<?>) snapshot.get("wan")).size();
+        }
+
+        CwmpService.Reply readValues(int... ids) {
+            StringBuilder items = new StringBuilder();
+            for (int id : ids) {
+                String instance = WAN_TABLE + id + ".";
+                items.append("<ParameterValueStruct><Name>" + instance + "ConnectionStatus</Name>"
+                        + "<Value>Connected</Value></ParameterValueStruct>"
+                        + "<ParameterValueStruct><Name>" + instance + "MACAddress</Name>"
+                        + "<Value>24:00:00:00:00:01</Value></ParameterValueStruct>");
+            }
+            return reply("<cwmp:GetParameterValuesResponse><ParameterList>" + items
+                    + "</ParameterList></cwmp:GetParameterValuesResponse>");
+        }
+
+        CwmpService.Reply readInstances(int... ids) {
+            StringBuilder items = new StringBuilder();
+            for (int id : ids) {
+                items.append("<ParameterInfoStruct><Name>" + WAN_TABLE + id
+                        + ".</Name><Writable>1</Writable></ParameterInfoStruct>");
+            }
+            return reply("<cwmp:GetParameterNamesResponse><ParameterList>" + items
+                    + "</ParameterList></cwmp:GetParameterNamesResponse>");
+        }
+
+        CwmpService.Reply reply(String rpc) {
+            String xml = """
+                    <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cwmp="urn:dslforum-org:cwmp-1-0">
+                    <soap:Header><cwmp:ID>%s</cwmp:ID></soap:Header>
+                    <soap:Body>%s</soap:Body></soap:Envelope>
+                    """.formatted(session.getPending().getCwmpId(), rpc);
+            return service.processRequest(xml, session.getSessionId(), session.getRemoteAddr());
+        }
     }
 
     @Test

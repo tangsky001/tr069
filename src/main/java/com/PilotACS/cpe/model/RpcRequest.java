@@ -11,6 +11,7 @@ import lombok.ToString;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** ACS 下发给 CPE 的一条 RPC 请求（会话里同时只有一条在飞） */
 @Data
@@ -31,6 +32,8 @@ public class RpcRequest {
 
     private String path;
     private boolean nextLevel;
+    /** 同会话 WAN 全子树回参发现的实例，用于核对后续 GPN 枚举。 */
+    private Set<String> expectedWanInstances;
 
     private List<String> names;
 

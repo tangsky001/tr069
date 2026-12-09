@@ -696,6 +696,10 @@ public class CwmpService {
         String root = BusinessPaths.detectRoot(s.getData(), props.getDefaultRootNode());
         switch (req.getKind()) {
             case GPN -> {
+                if (WanInventory.PURPOSE.equals(s.getPendingPurpose())) {
+                    WanInventory.reconcile(s.getData(), req, msg.getResults());
+                    break;
+                }
                 @SuppressWarnings("unchecked")
                 List<Map<String, Object>> gpnItems = TaskPlanner.TYPE_GPN.equals(cur.getType())
                         ? (List<Map<String, Object>>) cur.getCollected()
@@ -776,6 +780,12 @@ public class CwmpService {
                     }
                     if (gpvVals != null) {
                         gpvVals.put(p.path(), p.value() == null ? "" : p.value());
+                    }
+                }
+                if ("collect".equals(s.getPendingPurpose())) {
+                    for (RpcRequest confirmation : WanInventory.confirmations(s.getData(), req.getNames(),
+                            returnedPaths, req.taskKey())) {
+                        cur.getSteps().addFirst(new TaskRun.RpcStep(confirmation, WanInventory.PURPOSE));
                     }
                 }
                 // GPV 缺项不能证明实例消失；断点只登记本次响应中有证据的请求路径。
@@ -961,6 +971,9 @@ public class CwmpService {
             msg.getSetFaults().forEach(f -> detail.append(f.name()).append(':').append(f.faultString()).append(' '));
         }
         String purpose = s.getPendingPurpose();
+        if (WanInventory.PURPOSE.equals(purpose)) {
+            return;
+        }
         if ("scan".equals(purpose) || "probe".equals(purpose)
                 || "probe-full".equals(purpose) || "probe-root".equals(purpose)
                 || "probe-branch".equals(purpose) || "probe-split".equals(purpose)) {
