@@ -567,9 +567,10 @@ class CwmpOnRpcRunningMismatchTest {
                     return Map.of("sn", sn);
                 }
             };
-            service = new CwmpService(null, null, null, new NoopLifecycle(props), infoCache, null,
+            // tr069 开源版无 LicenseQuota，构造参数比 javaitms 少首位授权配额。
+            service = new CwmpService(null, null, new NoopLifecycle(props), infoCache, null,
                     new TaskWaitRegistry(registry), null, props, registry, store, null, null,
-                    new TestModelProfileService(), null, snapshots);
+                    new ModelProfileService(null, null, null, null, null), null, snapshots);
             session = registry.create("SN-WAN-REFRESH").session();
             session.setState(CwmpSession.STATE_RPC_RUNNING);
             session.setRemoteAddr("10.0.0.31");
