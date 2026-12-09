@@ -2221,6 +2221,28 @@ public class IntentDeliveryService {
             throw new BusinessException("当前机型参数树未匹配到可下发的 WAN 参数节点，已中止下发");
         }
 
+        // 删旧 WAN 前确认新连接核心叶子可写：机型库里这些叶子在所有同类连接上都只读时，新建后也写不进去，
+        // 先删再失败会把设备原有业务 WAN 全部删掉（模拟器复现：OfficeTen1800-G8S8 WANIPConnection 全只读）
+        if (!incremental && reusable == null) {
+            Set<String> coreLeaves = new LinkedHashSet<>(List.of("ConnectionType", "AddressingType"));
+            if (svcLeaf != null) {
+                coreLeaves.add(svcLeaf.substring(svcLeaf.lastIndexOf('.') + 1));
+            }
+            if (writeConnVlan) {
+                coreLeaves.add(connVlanLeaf.substring(connVlanLeaf.lastIndexOf('.') + 1));
+            }
+            List<String> readOnly = new ArrayList<>();
+            for (String leaf : coreLeaves) {
+                if (values.containsKey(base + leaf) && readOnlyOnAllConnections(data, cdPrefix, wantConnType, leaf)) {
+                    readOnly.add(leaf);
+                }
+            }
+            if (!readOnly.isEmpty()) {
+                throw new BusinessException("当前机型 " + wantConnType + " 的 " + String.join("/", readOnly)
+                        + " 在所有已有连接上均为只读，新建连接无法写入，已中止下发以保留原有 WAN");
+            }
+        }
+
         // 所有核心意图字段均验证可映射后，再正式排入 DeleteObject / AddObject / 解绑冲突端口 / SPV 计划
         Set<String> deletingWanBases = new LinkedHashSet<>();
         if (!incremental) {
@@ -3150,6 +3172,21 @@ public class IntentDeliveryService {
             }
         }
         return fallback;
+    }
+
+    /** 该叶子在参数树里至少出现一次且每个 WANConnectionDevice.{n}.{connType}.{m} 实例上都只读（只看 TR069 一条会误伤锁管理通道的固件） */
+    static boolean readOnlyOnAllConnections(DeviceData data, String cdPrefix, String connType, String leaf) {
+        Pattern p = Pattern.compile(Pattern.quote(cdPrefix) + "\\d+\\." + Pattern.quote(connType) + "\\.\\d+\\." + Pattern.quote(leaf));
+        boolean seen = false;
+        for (Map.Entry<String, CpeParam> e : data.all().entrySet()) {
+            if (p.matcher(e.getKey()).matches()) {
+                if (e.getValue().writable()) {
+                    return false;
+                }
+                seen = true;
+            }
+        }
+        return seen;
     }
 
     private static boolean isCdTableWritable(DeviceData data, String cdPrefix) {
