@@ -477,17 +477,12 @@ public class IntentDeliveryService {
                                     sn, deviceRow, data, stepSoftVerify, detail, located);
                         }
                         if (!located.rejectedItems.isEmpty()) {
-                            if (isSsidPrefixFallbackEnabled(resolvedFields)) {
-                                String fbDiag = tryRecoverWithCarrierSsidPrefix(
-                                        sn, deviceRow, liveData, data, stepSoftVerify, detail, located);
-                                if (fbDiag != null && !fbDiag.isBlank()) {
-                                    prefixDiag = (prefixDiag == null || prefixDiag.isBlank() || located.rejected.isEmpty())
-                                            ? fbDiag : (prefixDiag + "；" + fbDiag);
-                                }
-                            } else {
-                                String hint = "可在 WiFi 模板开启「强制前缀拒收时自动补前缀」以兼容运营商前缀限制固件";
-                                prefixDiag = (prefixDiag == null || prefixDiag.isBlank())
-                                        ? hint : (prefixDiag + "；" + hint);
+                            // 固件拒收无前缀 SSID 时一律自动补运营商前缀重试（不再由模板开关控制）
+                            String fbDiag = tryRecoverWithCarrierSsidPrefix(
+                                    sn, deviceRow, liveData, data, stepSoftVerify, detail, located);
+                            if (fbDiag != null && !fbDiag.isBlank()) {
+                                prefixDiag = (prefixDiag == null || prefixDiag.isBlank() || located.rejected.isEmpty())
+                                        ? fbDiag : (prefixDiag + "；" + fbDiag);
                             }
                         }
                     }
@@ -5693,14 +5688,6 @@ public class IntentDeliveryService {
         return true;
     }
 
-    private boolean isSsidPrefixFallbackEnabled(Map<String, Object> resolvedFields) {
-        String raw = text(resolvedFields, "ssid_prefix_fallback");
-        if (raw != null && !raw.isBlank()) {
-            return "true".equalsIgnoreCase(raw.trim());
-        }
-        return zteWifiPrefixCleaner != null && zteWifiPrefixCleaner.isGlobalWifiSsidPrefixFallback();
-    }
-
     /** 公共复放：SSID 恢复落定后，把前面因核心参数被拒而延后的 Enable/RadioEnabled 开关补写回去 */
     private void replaySkippedEnableItems(String sn, Set<String> stepSoftVerify,
                                           List<Map<String, String>> detail, LocateResult located,
@@ -5869,7 +5856,7 @@ public class IntentDeliveryService {
         located.rejectedItems.clear();
         located.rejectedItems.addAll(stillRejectedItems);
         if (stillRejected.isEmpty()) {
-            return "固件强制要求运营商前缀，已按前缀兼容开关自动补前缀下发并生效（"
+            return "固件强制要求运营商前缀，已自动补前缀下发并生效（"
                     + String.join("，", rewrittenSummary) + "）";
         }
         return "已尝试运营商前缀兼容重发，但仍被设备拒绝";

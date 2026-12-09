@@ -116,11 +116,6 @@ public class ZteWifiPrefixCleaner {
         this.props = props;
     }
 
-    /** 全局默认是否启用 WiFi 运营商强制前缀自动补齐兼容（供未显式配置该字段的模板回退使用） */
-    public boolean isGlobalWifiSsidPrefixFallback() {
-        return props != null && props.isWifiSsidPrefixFallback();
-    }
-
     /**
      * 尝试清理中兴光猫底层 WLANCfg.ESSIDPrefix。
      * 调用方需位于单设备编排会话内（已持有编排锁）。

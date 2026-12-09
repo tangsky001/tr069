@@ -90,10 +90,6 @@ public final class TemplateFieldDefs {
                 List.of(opt("true", "是"), opt("false", "否")), null));
         defs.add(def(category, "ssid", "SSID 名称", "string", "", null,
                 Map.of("tip", "支持变量：%room% 表示房间号（台账未登记时兜底 0000）")));
-        defs.add(def(category, "ssid_prefix_fallback", "强制前缀拒收时自动补前缀", "enum", "false",
-                List.of(opt("false", "否（严格按原名下发）"),
-                        opt("true", "是（被拒时自动补 CMCC-/ChinaNet-/CU_ 前缀）")),
-                Map.of("tip", "仅在光猫固件强制校验运营商前缀（9003/9007 拒收无前缀 SSID）且无法自动清前缀时生效，默认关闭")));
         defs.add(def(category, "wifi_instance", "SSID 实例号", "number", null, null,
                 Map.of("tip", "留空按业务模板顺序自动分配同频段第 1/2/3... 个 SSID（如首条关闭 SSID1、次条启用 SSID2）；仅需强制固定实例号时填写",
                         "min", 1, "max", 64)));

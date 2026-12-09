@@ -158,7 +158,4 @@ public class CpeProperties {
 
     /** 中兴光猫 Telnet 兜底密码（TR-069 掩码回读时使用，支持逗号分隔多候选，如 Zte521） */
     private String zteTelnetPassword = "Zte521";
-
-    /** WiFi 模板未显式指定 ssid_prefix_fallback 时的全局默认值（默认关闭；遇运营商强制前缀被拒时可全局开启自动补前缀） */
-    private boolean wifiSsidPrefixFallback = false;
 }
