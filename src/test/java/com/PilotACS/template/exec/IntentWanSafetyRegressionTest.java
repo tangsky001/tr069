@@ -77,4 +77,16 @@ class IntentWanSafetyRegressionTest {
         assertEquals(IntentDeliveryService.WanRole.MANAGEMENT,
                 IntentDeliveryService.classifyWan(live, live, mgmtBase, "10.10.10.2", pf));
     }
+
+    @Test
+    void verifyFailureKeepsCreatedWanOnlyWhenLegacyWanAlreadyRemoved() {
+        String created = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.";
+        // NBELB1BEF969 / RCOM7006936A：存量 IP 连接已删，回读不一致时不得再删新建拨号连接
+        assertTrue(IntentDeliveryService.keepCreatedWanOnVerifyFailure(true, created));
+        // 存量连接未删（或只清理了空壳）：照旧回滚，避免残留孤儿连接
+        assertFalse(IntentDeliveryService.keepCreatedWanOnVerifyFailure(false, created));
+        // 没有新建连接（如只建了 WANConnectionDevice）：没有可保留的上网连接，照旧回滚
+        assertFalse(IntentDeliveryService.keepCreatedWanOnVerifyFailure(true, null));
+        assertFalse(IntentDeliveryService.keepCreatedWanOnVerifyFailure(true, " "));
+    }
 }

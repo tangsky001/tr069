@@ -297,6 +297,8 @@ public class IntentDeliveryService {
             String newInstance = null;
             String createdCdPath = null;
             String createdConnPath = null;
+            // 本次是否已删除（或禁用）存量上网连接；回读失败时据此决定是否保留新建连接，避免光猫断网
+            boolean legacyWanRemoved = false;
             Map<String, String> expected = new LinkedHashMap<>();
             Map<String, Map<String, String>> expectedSpecs = new LinkedHashMap<>();
             Set<String> softVerifyPaths = new LinkedHashSet<>();
@@ -309,6 +311,7 @@ public class IntentDeliveryService {
                 String fallback = rawFallback == null ? null : String.valueOf(rawFallback);
                 boolean optionalDelete = Boolean.TRUE.equals(taskParams.remove("__optional"));
                 boolean cleanupDelete = Boolean.TRUE.equals(taskParams.remove("__cleanup"));
+                boolean legacyWanDelete = Boolean.TRUE.equals(taskParams.remove("__legacyWan"));
                 Object rawRole = taskParams.remove("__role");
                 String role = rawRole == null ? "" : String.valueOf(rawRole);
                 taskParams.putIfAbsent("__summary", desc);
@@ -377,6 +380,9 @@ public class IntentDeliveryService {
                     boolean firmwareRejectDelete = Pattern.compile("\\b900[1238]\\b").matcher(fault).find();
                     if (ok) {
                         persistDeletedSubtree(sn, data, liveData, realPath);
+                        if (legacyWanDelete) {
+                            legacyWanRemoved = true;
+                        }
                     } else if (notExist) {
                         persistDeletedSubtree(sn, data, liveData, realPath);
                         detail.add(row("跳过: " + desc, realPath, "skip", fault));
@@ -389,6 +395,9 @@ public class IntentDeliveryService {
                         if (cleanupDelete && (realPath.contains(".WANIPConnection.") || realPath.contains(".WANPPPConnection."))) {
                             triedDisable = true;
                             disabled = tryDisableLegacyWan(sn, liveData, realPath, username);
+                            if (disabled && legacyWanDelete) {
+                                legacyWanRemoved = true;
+                            }
                         }
                         String disableNote = !triedDisable ? "，已跳过继续"
                                 : (disabled ? "，已成功禁用旧连接并继续新建目标连接"
@@ -572,7 +581,19 @@ public class IntentDeliveryService {
                     verify(sn, expected, expectedSpecs, softVerifyPaths,
                             createdConnPath != null || createdCdPath != null, detail, out);
                     if (Boolean.FALSE.equals(out.get("success"))) {
-                        rollbackCreatedWan(sn, createdConnPath, createdCdPath, detail, username);
+                        if (keepCreatedWanOnVerifyFailure(legacyWanRemoved, createdConnPath)) {
+                            // 参数已被光猫受理、仅回读不一致：存量上网连接已删，再回滚新连接会让光猫只剩 TR069 管理通道而断网
+                            String keepNote = "原有上网连接已在本次下发中删除或禁用，为避免光猫断网已保留新建连接 "
+                                    + createdConnPath + "，请人工核对回读不一致的参数";
+                            Logs.warn(Logs.Module.CPE_PUSH, "回读校验未通过但存量上网连接已删除，保留新建连接不回滚 sn={} path={}",
+                                    sn, createdConnPath);
+                            detail.add(row("保留新建连接", createdConnPath, "skip", keepNote));
+                            out.put("keptCreatedWan", createdConnPath);
+                            String err = String.valueOf(out.getOrDefault("error", ""));
+                            out.put("error", err.isBlank() ? keepNote : err + "；" + keepNote);
+                        } else {
+                            rollbackCreatedWan(sn, createdConnPath, createdCdPath, detail, username);
+                        }
                     }
                 } else if (!out.containsKey("verified")) {
                     out.put("verified", "yes");
@@ -1045,6 +1066,14 @@ public class IntentDeliveryService {
 
     private static String normalizeObjectPath(String path) {
         return path.endsWith(".") ? path : path + ".";
+    }
+
+    /**
+     * 回读校验未通过时是否保留新建连接：本次已删除/禁用存量上网连接、且新连接已建好时保留，
+     * 否则回滚会让光猫只剩 TR069 管理通道而断网。参数写入阶段失败不走此判断，照旧回滚。
+     */
+    static boolean keepCreatedWanOnVerifyFailure(boolean legacyWanRemoved, String createdConnPath) {
+        return legacyWanRemoved && createdConnPath != null && !createdConnPath.isBlank();
     }
 
     /** 新建 WAN 后后续 SPV 失败时尽力回滚删除空壳 WAN 实例，避免泄漏孤儿连接占满光猫 WAN 上限 */
@@ -1583,11 +1612,22 @@ public class IntentDeliveryService {
         return true;
     }
 
+    private static boolean isPppRoutedType(String value) {
+        String v = value == null ? "" : value.trim();
+        return "IP_Routed".equalsIgnoreCase(v) || "PPPoE_Routed".equalsIgnoreCase(v);
+    }
+
     private static boolean same(String path, String a, String b) {
         if (a == null || b == null) {
             return a == b;
         }
         if (a.equals(b)) {
+            return true;
+        }
+        // WANPPPConnection.ConnectionType：TR-098 标准值为 IP_Routed，移动等定制固件受理后回读为 PPPoE_Routed，
+        // 二者同为 PPPoE 路由拨号。若判为不一致，会触发回滚删掉刚建好的拨号连接，而存量 WAN 此前已被删除。
+        if (path != null && path.endsWith(".ConnectionType") && path.contains(".WANPPPConnection.")
+                && isPppRoutedType(a) && isPppRoutedType(b)) {
             return true;
         }
         // SIP.URI 允许固件在回读时自动补全或剥离 sip:/@domain，但号码/用户部分必须严格大小写精确一致
@@ -2252,9 +2292,13 @@ public class IntentDeliveryService {
                     continue;
                 }
                 deletingWanBases.add(w.base);
+                // 空壳残留不承载上网，删除它不算删掉存量上网连接
+                Map<String, Object> cleanupFlags = w.emptyOrphan
+                        ? Map.of("__cleanup", true)
+                        : Map.of("__cleanup", true, "__legacyWan", true);
                 plan.add(step((w.emptyOrphan ? "清理空壳残留连接 " : "删除存量连接 ")
                                 + "WANConnectionDevice." + w.cd + "." + w.connType + "." + w.inst,
-                        taskJson("DeleteObject", w.base, Map.of("__cleanup", true))));
+                        taskJson("DeleteObject", w.base, cleanupFlags)));
                 if ((multiCdTopology || w.cd != singleTargetCd) && !keptCds.contains(w.cd)) {
                     cdsToClean.add(w.cd);
                 }
