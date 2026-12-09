@@ -32,9 +32,15 @@ final class WanInventory {
         }
         String scope = requested.getFirst();
         Map<String, Set<String>> freshByTable = new LinkedHashMap<>();
+        Set<String> freshConnectionDevices = new LinkedHashSet<>();
         for (String path : returned) {
             if (!path.startsWith(scope)) {
                 continue;
+            }
+            String relative = path.substring(scope.length());
+            int separator = relative.indexOf('.');
+            if (separator > 0 && INSTANCE_NUMBER.matcher(relative.substring(0, separator + 1)).matches()) {
+                freshConnectionDevices.add(scope + relative.substring(0, separator + 1));
             }
             var match = INSTANCE.matcher(path).region(scope.length(), path.length());
             if (match.lookingAt()) {
@@ -42,18 +48,42 @@ final class WanInventory {
                 freshByTable.computeIfAbsent(table, ignored -> new LinkedHashSet<>()).add(table + match.group(2));
             }
         }
+        // 整张 IP/PPP 表或整个 WANConnectionDevice 消失时，返回路径中没有新表可供上面的循环发现。
+        // 从已有缓存补出候选表，再用同会话 GPN 证明空表后才允许清理。
+        for (String path : data.all().keySet()) {
+            if (!path.startsWith(scope)) {
+                continue;
+            }
+            var match = INSTANCE.matcher(path).region(scope.length(), path.length());
+            if (match.lookingAt()) {
+                String table = scope + match.group(1);
+                freshByTable.computeIfAbsent(table, ignored -> new LinkedHashSet<>());
+            }
+        }
         List<RpcRequest> confirmations = new ArrayList<>();
+        Set<String> absentConnectionDevices = new LinkedHashSet<>();
         freshByTable.forEach((table, fresh) -> {
             boolean stale = data.instances(table).stream().map(id -> table + id + ".")
                     .anyMatch(instance -> !fresh.contains(instance)
                             && (observed(data.get(instance + "ConnectionType"))
                                 || observed(data.get(instance + "ConnectionStatus"))));
             if (stale) {
-                RpcRequest confirmation = RpcRequest.gpn(table, true, key);
-                confirmation.setExpectedWanInstances(Set.copyOf(fresh));
-                confirmations.add(confirmation);
+                String connectionDevice = table.substring(0, table.indexOf('.', scope.length()) + 1);
+                if (!freshConnectionDevices.contains(connectionDevice)) {
+                    absentConnectionDevices.add(connectionDevice);
+                } else {
+                    RpcRequest confirmation = RpcRequest.gpn(table, true, key);
+                    confirmation.setExpectedWanInstances(Set.copyOf(fresh));
+                    confirmations.add(confirmation);
+                }
             }
         });
+        if (!absentConnectionDevices.isEmpty()) {
+            // 已消失的父对象不可再查询其子表，应枚举仍有效的父表确认。
+            RpcRequest confirmation = RpcRequest.gpn(scope, true, key);
+            confirmation.setExpectedWanInstances(Set.copyOf(freshConnectionDevices));
+            confirmations.add(confirmation);
+        }
         return confirmations;
     }
 

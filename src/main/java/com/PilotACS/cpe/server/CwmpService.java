@@ -782,9 +782,11 @@ public class CwmpService {
                         gpvVals.put(p.path(), p.value() == null ? "" : p.value());
                     }
                 }
+                List<RpcRequest> wanConfirmations = List.of();
                 if ("collect".equals(s.getPendingPurpose())) {
-                    for (RpcRequest confirmation : WanInventory.confirmations(s.getData(), req.getNames(),
-                            returnedPaths, req.taskKey())) {
+                    wanConfirmations = WanInventory.confirmations(s.getData(), req.getNames(),
+                            returnedPaths, req.taskKey());
+                    for (RpcRequest confirmation : wanConfirmations) {
                         cur.getSteps().addFirst(new TaskRun.RpcStep(confirmation, WanInventory.PURPOSE));
                     }
                 }
@@ -805,7 +807,9 @@ public class CwmpService {
                                 : returnedPaths.contains(name);
                         if (!returned) {
                             missing.add(name);
-                        } else if (completedNames != null) {
+                        } else if (completedNames != null && wanConfirmations.isEmpty()) {
+                            // WAN 清单仍有同会话确认请求时，不能把原前缀记为完成。
+                            // 否则断线续跑会跳过 GPV，确认请求也会随内存会话一起丢失。
                             completedNames.add(name);
                         }
                     }

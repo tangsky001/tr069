@@ -349,6 +349,91 @@ class CwmpOnRpcRunningMismatchTest {
         assertTrue(rejected.store.deletedPaths.isEmpty());
     }
 
+    @Test
+    void businessRefreshClearsEmptyIpTableOnlyAfterMatchingEnumeration() {
+        WanRefreshFixture fixture = new WanRefreshFixture();
+        String ppp = WAN_SCOPE + "1.WANPPPConnection.1.ConnectionStatus";
+        fixture.session.getData().put(new CpeParam(ppp, "Connected", "string", false, true, 1L));
+        assertEquals(200, fixture.reply("""
+                <cwmp:GetParameterValuesResponse><ParameterList>
+                <ParameterValueStruct><Name>%s</Name><Value>Connected</Value></ParameterValueStruct>
+                </ParameterList></cwmp:GetParameterValuesResponse>
+                """.formatted(ppp)).httpStatus());
+        assertEquals(WAN_TABLE, fixture.session.getPending().getPath());
+        assertEquals(5, fixture.wanCount());
+        assertEquals(204, fixture.readInstances().httpStatus());
+        assertEquals(1, fixture.wanCount());
+        assertTrue(fixture.session.getData().has(ppp));
+        assertTrue(fixture.store.deletedPaths.contains(WAN_TABLE + "3.ConnectionStatus"));
+    }
+
+    @Test
+    void businessRefreshConfirmsMissingParentAtConnectionDeviceTable() {
+        WanRefreshFixture fixture = new WanRefreshFixture();
+        String removed = WAN_SCOPE + "2.WANIPConnection.1.ConnectionStatus";
+        fixture.session.getData().put(new CpeParam(removed, "Connected", "string", false, true, 1L));
+        assertEquals(200, fixture.readValues(1, 2, 3, 30).httpStatus());
+        assertEquals(WAN_SCOPE, fixture.session.getPending().getPath());
+        assertTrue(fixture.session.getData().has(removed));
+        assertEquals(204, fixture.reply("""
+                <cwmp:GetParameterNamesResponse><ParameterList>
+                <ParameterInfoStruct><Name>%s1.</Name><Writable>1</Writable></ParameterInfoStruct>
+                </ParameterList></cwmp:GetParameterNamesResponse>
+                """.formatted(WAN_SCOPE)).httpStatus());
+        assertEquals(4, fixture.wanCount());
+        assertFalse(fixture.session.getData().has(removed));
+        assertTrue(fixture.store.deletedPaths.contains(removed));
+    }
+
+    @Test
+    void businessRefreshKeepsMissingParentWhenEnumerationDisagrees() {
+        WanRefreshFixture fixture = new WanRefreshFixture();
+        String removed = WAN_SCOPE + "2.WANIPConnection.1.ConnectionStatus";
+        fixture.session.getData().put(new CpeParam(removed, "Connected", "string", false, true, 1L));
+        assertEquals(200, fixture.readValues(1, 2, 3, 30).httpStatus());
+        assertEquals(204, fixture.reply("""
+                <cwmp:GetParameterNamesResponse><ParameterList>
+                <ParameterInfoStruct><Name>%s1.</Name><Writable>1</Writable></ParameterInfoStruct>
+                <ParameterInfoStruct><Name>%s2.</Name><Writable>1</Writable></ParameterInfoStruct>
+                </ParameterList></cwmp:GetParameterNamesResponse>
+                """.formatted(WAN_SCOPE, WAN_SCOPE)).httpStatus());
+        assertEquals(5, fixture.wanCount());
+        assertTrue(fixture.store.deletedPaths.isEmpty());
+    }
+
+    @Test
+    void businessRefreshRepeatsGpvOnResumeWhileInventoryConfirmationIsPending() throws Exception {
+        WanRefreshFixture fixture = new WanRefreshFixture();
+        TaskRun run = fixture.session.getCurrent();
+        run.setTaskId(123L);
+        String xml = """
+                <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cwmp="urn:dslforum-org:cwmp-1-0">
+                <soap:Header><cwmp:ID>777</cwmp:ID></soap:Header>
+                <soap:Body><cwmp:GetParameterValuesResponse><ParameterList>
+                <ParameterValueStruct><Name>%s1.ConnectionStatus</Name><Value>Connected</Value></ParameterValueStruct>
+                <ParameterValueStruct><Name>%s2.ConnectionStatus</Name><Value>Connected</Value></ParameterValueStruct>
+                <ParameterValueStruct><Name>%s30.ConnectionStatus</Name><Value>Connected</Value></ParameterValueStruct>
+                </ParameterList></cwmp:GetParameterValuesResponse></soap:Body></soap:Envelope>
+                """.formatted(WAN_TABLE, WAN_TABLE, WAN_TABLE);
+        var message = com.PilotACS.cpe.soap.SoapParser.parse(xml);
+        var apply = CwmpService.class.getDeclaredMethod("applyResponse", CwmpSession.class,
+                com.PilotACS.cpe.model.SoapMessage.class, boolean.class);
+        apply.setAccessible(true);
+        apply.invoke(fixture.service, fixture.session, message, true);
+        assertEquals(1, run.getSteps().size());
+        assertEquals(WanInventory.PURPOSE, run.getSteps().peek().purpose());
+        assertEquals(Set.of(), run.getCollected().get("completedNames"));
+        TaskRun resumed = new TaskPlanner(new CpeProperties()).build(
+                Map.of("id", 123L, "type", TaskPlanner.TYPE_GPV, "exec_params_json",
+                        Map.of("names", List.of(WAN_SCOPE), "resume", true,
+                                "completedNames", run.getCollected().get("completedNames"))),
+                fixture.session.getData(), "InternetGatewayDevice.", Map.of());
+        assertFalse(resumed.finished());
+        assertEquals(RpcRequest.Kind.GPV, resumed.peek().request().getKind());
+        assertEquals(List.of(WAN_SCOPE), resumed.peek().request().getNames());
+        assertTrue(fixture.session.getData().has(WAN_TABLE + "3.ConnectionStatus"));
+    }
+
     private static final String WAN_SCOPE = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.";
     private static final String WAN_TABLE = WAN_SCOPE + "1.WANIPConnection.";
 
