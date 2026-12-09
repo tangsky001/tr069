@@ -82,6 +82,12 @@ public class CpeProperties {
     /** 参数树 SQLite 库文件路径 */
     private String sqlitePath = "data/template.pack";
 
+    /** template.pack 定时备份的 cron（默认每天 03:30），备份到库文件同目录下的 backup/ */
+    private String backupCron = "0 30 3 * * *";
+
+    /** template.pack 备份保留天数，超期自动删除；0 表示不删除 */
+    private int backupRetainDays = 14;
+
     /** 启动时自动补建台账/任务表 */
     private boolean autoCreateTable = true;
 

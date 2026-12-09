@@ -88,6 +88,9 @@ acs:
     gpv-batch-size: 32
     # 设备参数树/机型模板库（template.pack 随包内置 resources/data，首次启动释放到运行目录）
     sqlite-path: data/template.pack
+    # template.pack 定时备份：在线备份到库文件同目录的 backup/（不停服务），按天数保留
+    backup-cron: "0 30 3 * * *"
+    backup-retain-days: 14
     # 台账/任务表是否启动时自动补建（MySQL，DDL 与 sql/mysql.sql 一致）
     auto-create-table: true
     # 反向连接（Connection Request）账号密码与超时
