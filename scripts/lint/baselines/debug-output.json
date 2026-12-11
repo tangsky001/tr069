@@ -1,0 +1,14 @@
+{
+  "java_stdout": {
+    "count": 0,
+    "files": {}
+  },
+  "js_console": {
+    "count": 3,
+    "files": {
+      "web/src/utils/request.js": 2,
+      "web/src/views/login/index.vue": 1
+    }
+  },
+  "note": "may only shrink"
+}

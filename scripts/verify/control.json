@@ -1,0 +1,33 @@
+{
+  "services": [
+    {
+      "name": "backend",
+      "cwd": ".",
+      "run": "mvn spring-boot:run",
+      "ready": {
+        "url": "http://localhost:${BACKEND_PORT:-8888}/"
+      },
+      "timeout": 300,
+      "confirm": "[CONFIRM] run command and port guessed from the build and server.port; prefer the project's own start script"
+    },
+    {
+      "name": "frontend-web",
+      "cwd": "web",
+      "run": "npm run dev",
+      "ready": {
+        "log": "Local:|App running at"
+      },
+      "timeout": 180,
+      "confirm": "[CONFIRM] dev server command and its ready line"
+    }
+  ],
+  "doctor": [
+    {
+      "name": "backend answers",
+      "url": "http://localhost:${BACKEND_PORT:-8888}/",
+      "expect_status": 200,
+      "confirm": "[CONFIRM] use a read-only health URL (for example /actuator/health) and its real status and text"
+    }
+  ],
+  "confirm": "[CONFIRM] verified locally? If the team verifies on a deployed test instance (staging), drop services and point doctor there, with a \"commit\" check"
+}

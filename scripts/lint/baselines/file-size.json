@@ -1,0 +1,33 @@
+{
+  "oversized": {
+    "count": 247,
+    "files": {
+      "src/main/java/com/PilotACS/biz/service/BizTemplateExecutionService.java": 1,
+      "src/main/java/com/PilotACS/cpe/controller/DeviceController.java": 2,
+      "src/main/java/com/PilotACS/cpe/server/CwmpService.java": 16,
+      "src/main/java/com/PilotACS/cpe/service/BusinessSnapshotService.java": 11,
+      "src/main/java/com/PilotACS/cpe/service/DeviceAdminService.java": 6,
+      "src/main/java/com/PilotACS/cpe/service/ModelProfileService.java": 2,
+      "src/main/java/com/PilotACS/cpe/service/ZteWifiPrefixCleaner.java": 2,
+      "src/main/java/com/PilotACS/cpe/store/CpeStore.java": 10,
+      "src/main/java/com/PilotACS/olt/controller/OltController.java": 3,
+      "src/main/java/com/PilotACS/olt/service/OltOntRegService.java": 6,
+      "src/main/java/com/PilotACS/olt/service/OltService.java": 43,
+      "src/main/java/com/PilotACS/olt/telnet/OltCliSession.java": 17,
+      "src/main/java/com/PilotACS/olt/telnet/OltInfoParser.java": 17,
+      "src/main/java/com/PilotACS/template/exec/IntentDeliveryService.java": 57,
+      "src/main/java/com/PilotACS/worklist/service/WorklistDeliveryService.java": 5,
+      "web/src/api/olt.js": 1,
+      "web/src/components/DeviceBusinessPanel/index.vue": 4,
+      "web/src/views/device/list.vue": 25,
+      "web/src/views/olt/components/device/OltBoardPanel.vue": 3,
+      "web/src/views/olt/components/ont/OltOntRegPanel.vue": 3,
+      "web/src/views/olt/components/ont/OltOntStatusPanel.vue": 5,
+      "web/src/views/olt/components/setup/OltHuaweiQuickSetupDialog.vue": 1,
+      "web/src/views/olt/components/template/OltDbaPanel.vue": 4,
+      "web/src/views/olt/mixins/oltDetail.js": 2,
+      "web/src/views/worklist/orders.vue": 1
+    }
+  },
+  "note": "may only shrink"
+}

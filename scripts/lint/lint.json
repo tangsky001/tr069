@@ -1,0 +1,106 @@
+{
+  "base_ref": "origin/master",
+  "roots": [
+    "src/main/java",
+    "web/src"
+  ],
+  "scenes": {
+    "backend": {
+      "title": "Backend",
+      "side": "Backend",
+      "skills": [
+        "gitee-tr069-backend",
+        "kh-architect"
+      ]
+    },
+    "frontend": {
+      "title": "Frontend",
+      "side": "Frontend",
+      "skills": [
+        "gitee-tr069-frontend",
+        "kh-architect"
+      ]
+    },
+    "repo": {
+      "title": "Repo & process",
+      "side": "Repo",
+      "skills": [
+        "kh-start",
+        "gitee-tr069-build"
+      ]
+    }
+  },
+  "stages": {
+    "local": {
+      "title": "Local: while writing",
+      "how": "`python scripts/lint/lintctl.py run --scene <scene-key>`",
+      "block": "self-check"
+    },
+    "push": {
+      "title": "Local: before push",
+      "how": "`python scripts/check-lint.py --ci`",
+      "block": "do not push if red"
+    },
+    "ci": {
+      "title": "Remote: CI",
+      "how": "No CI yet; not wired. Run `python scripts/check-lint.py --ci` locally before push.",
+      "block": "gate"
+    }
+  },
+  "module_stages": [
+    "local",
+    "push",
+    "ci"
+  ],
+  "gates": [
+    {
+      "name": "mvn test",
+      "scene": "backend",
+      "what": "Backend tests",
+      "stages": [
+        "ci"
+      ]
+    },
+    {
+      "name": "ESLint (web)",
+      "scene": "frontend",
+      "what": "ESLint errors in web/src (`npm run lint`)",
+      "stages": [
+        "push",
+        "ci"
+      ]
+    }
+  ],
+  "rules": {
+    "file_size": {
+      "limits": {
+        ".java": 800,
+        ".kt": 800,
+        ".ts": 600,
+        ".tsx": 600,
+        ".js": 600,
+        ".vue": 600,
+        ".py": 800,
+        ".go": 800
+      }
+    }
+  },
+  "disabled": [
+    "conflict_markers",
+    "env_files",
+    "script_owner"
+  ],
+  "skill_mining": {
+    "history_min_commits": 5,
+    "history_min_days": 30,
+    "history_max_candidates": 3,
+    "session_min_steps": 5,
+    "session_min_occurrences": 3,
+    "decline_cooldown_days": 30
+  },
+  "disabled_reasons": {
+    "conflict_markers": "switched off at kh init: 1 existing hits in code nobody was asked to fix; turn back on after they are fixed",
+    "env_files": "switched off at kh init: 3 existing hits in code nobody was asked to fix; turn back on after they are fixed",
+    "script_owner": "switched off at kh init: 6 existing hits in code nobody was asked to fix; turn back on after they are fixed"
+  }
+}
