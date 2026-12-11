@@ -51,3 +51,6 @@ tools/
 ## 前端构建产物由 web/ 生成（python scripts/build.py），不随源码入库
 #############
 src/main/resources/static/
+
+# Python bytecode (kh lint and dev scripts)
+__pycache__/
